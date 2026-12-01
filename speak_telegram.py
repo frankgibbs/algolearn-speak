@@ -79,6 +79,12 @@ WATCH_POLL_SECONDS = 0.05             # how often the watch looks at the queue w
 WATCH_DRAIN_GRACE_SECONDS = 30.0      # play_watched: the drain may run this long past the audio queued
 HANG_UP_TIMEOUT = 8.0      # leave_call; with disconnect, stays inside compose's stop_grace_period
 DISCONNECT_TIMEOUT = 5.0
+# Telegram link recovery (owner decision 2026-12-01, after the link died at 11:14Z and stayed dead
+# until a restart): once Telethon gives up on its own reconnects, the link reconnects the same
+# client, retrying until it is back. The wait between attempts doubles from the first to the cap.
+LINK_CONNECT_TIMEOUT = 120.0     # one reconnect attempt: Telethon's own 5 tries take up to ~55 s, then the init requests
+LINK_RETRY_FIRST_DELAY = 5.0
+LINK_RETRY_MAX_DELAY = 60.0
 EVENT_BUFFER_SIZE = 500
 STATS_FAST_INTERVAL = 1.0    # amplitude summaries: every second ...
 STATS_FAST_SECONDS = 10.0    # ... for the first 10 s after the call is answered ...
@@ -571,6 +577,13 @@ class TelegramLink:
         self._pulse_last_id = 0
         self._pulse_task: asyncio.Task | None = None
         self._pulse_failures = 0
+        # Telegram link supervision (loop thread only): the task watching Telethon's `disconnected`,
+        # and while the link is down, why it went down and since when (monotonic).
+        self._link_task: asyncio.Task | None = None
+        self._link_down: str | None = None
+        self._link_down_at = 0.0
+        self._link_disconnect: asyncio.Future | None = None   # the supervisor's client.disconnect()
+        self._stopping = False   # set by _disconnect: supervision is cancelled on purpose
 
     def _event(self, event: str, **fields) -> None:
         """Record a call event for the current call (elapsed seconds since it was requested)."""
@@ -704,13 +717,93 @@ class TelegramLink:
 
         self._calls._handle_connection_changed = observe_connection
 
+        await self._connect_client()
+        await self._calls.start()
+        self._user_id = (await self._client.get_entity(self.target)).id
+        self._link_task = asyncio.get_running_loop().create_task(self._supervise_link(), name="telegram-link")
+        self._link_task.add_done_callback(self._link_task_done)
+
+    async def _connect_client(self) -> None:
         # connect() + is_user_authorized(), not start(): start() would prompt on stdin for a
         # phone number if the session were revoked, which under a restart policy loops forever.
         await self._client.connect()
         if not await self._client.is_user_authorized():
             raise RuntimeError("TELEGRAM_SESSION is not authorized (revoked or expired); create a new session for the algolearn.ai account")
-        await self._calls.start()
-        self._user_id = (await self._client.get_entity(self.target)).id
+
+    # ------------------------------------------------------------ link supervision
+
+    async def _supervise_link(self) -> None:
+        """Telethon reconnects a dropped connection itself, `connection_retries` (5) times; when
+        those fail it disconnects for good and resolves `client.disconnected`
+        (telethon/network/mtprotosender.py `_reconnect` -> `_disconnect(error=...)`), and nothing
+        reconnects it: py-tgcalls then raises MTProtoClientNotConnected on every call (2026-12-01).
+        This watches that future and reconnects the same client until it is back. stop() cancels
+        it before its own disconnect, so a deliberate disconnect is never treated as a loss.
+        (Telethon's own _switch_dc also disconnects and reconnects; it runs only on a login-time
+        migrate error, which this daemon's authorized session does not hit.)"""
+        while True:
+            try:
+                await self._client.disconnected   # a fresh future after each successful connect()
+                updates_error = getattr(self._client, "_updates_error", None)   # set by the update loop's disconnect
+                reason = describe(updates_error) if updates_error else "Telethon disconnected from Telegram"
+            except asyncio.CancelledError:
+                if self._own_cancel():
+                    raise
+                reason = "Telethon cancelled the connection"
+            except BaseException as e:
+                reason = describe(e)
+            self._link_down, self._link_down_at = reason, time.monotonic()
+            log.error("telegram link DOWN: %s; reconnecting until it is back (call state %s)", reason, self._state)
+            self.record_unbound_event("telegram_link_down", reason=reason, call_state=self._state)
+            await self._reconnect_link()
+
+    @staticmethod
+    def _own_cancel() -> bool:
+        """True when the running task itself was cancelled (stop()); False for a CancelledError
+        leaking out of Telethon, which cancels pending requests when it disconnects
+        (mtprotosender.py _disconnect) and must count as a failed attempt, not end supervision."""
+        return asyncio.current_task().cancelling() > 0
+
+    async def _reconnect_link(self) -> None:
+        attempt = 0
+        delay = LINK_RETRY_FIRST_DELAY
+        while True:
+            attempt += 1
+            log.warning("telegram link DOWN: reconnect attempt %d (down %.0fs: %s)",
+                        attempt, time.monotonic() - self._link_down_at, self._link_down)
+            try:
+                # disconnect() first: it cancels the dead client's update and keepalive loops,
+                # so connect() starts exactly one of each (telegrambaseclient.py _disconnect).
+                # It runs as a shielded task, kept so stop() can wait for it instead of racing it.
+                self._link_disconnect = asyncio.ensure_future(self._client.disconnect())
+                await self._link_disconnect
+                await asyncio.wait_for(self._connect_client(), LINK_CONNECT_TIMEOUT)
+            except asyncio.CancelledError as e:
+                if self._own_cancel():
+                    raise
+                error = e
+            except BaseException as e:
+                error = e
+            else:
+                down_s = round(time.monotonic() - self._link_down_at, 1)
+                self._link_down = None
+                log.info("telegram link ready (target %s, user id %s; reconnected on attempt %d after %.0fs down)",
+                         self.target, self._user_id, attempt, down_s)
+                self.record_unbound_event("telegram_link_ready", attempt=attempt, down_s=down_s)
+                return
+            log.error("telegram link DOWN: reconnect attempt %d failed: %s; next attempt in %.0fs",
+                      attempt, describe(error), delay)
+            self.record_unbound_event("telegram_link_retry_failed", attempt=attempt, error=describe(error),
+                                      retry_in_s=delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, LINK_RETRY_MAX_DELAY)
+
+    def _link_task_done(self, task: asyncio.Task) -> None:
+        if task.cancelled() and self._stopping:
+            return
+        error = None if task.cancelled() else task.exception()
+        log.error("telegram link supervision STOPPED: %s; a lost link will not be reconnected",
+                  describe(error) if error else "cancelled" if task.cancelled() else "it returned")
 
     def stop(self) -> None:
         """Hang up (or abandon a ringing call) and disconnect. The caller must then os._exit:
@@ -734,6 +827,14 @@ class TelegramLink:
         self._loop.close()
 
     async def _disconnect(self) -> None:
+        # Supervision first, so this deliberate disconnect is not taken for a lost link.
+        self._stopping = True
+        if self._link_task is not None:
+            self._link_task.cancel()
+            await asyncio.wait([self._link_task])
+            self._link_task = None
+        if self._link_disconnect is not None and not self._link_disconnect.done():
+            await asyncio.wait([self._link_disconnect])   # the supervisor's own disconnect, still running
         # Telethon's disconnect() is a coroutine when called on its running loop (here),
         # but runs synchronously and returns None when called from another thread.
         await self._client.disconnect()
@@ -849,6 +950,16 @@ class TelegramLink:
             return ALREADY_CONNECTED
         if self._state != NONE:
             raise RuntimeError(f"a Telegram call is already {self._state}")
+        # Nothing is dialed on a dead link: say so, never a bare MTProtoClientNotConnected.
+        if self._link_task is None or self._link_task.done():
+            raise RuntimeError("telegram link supervision has STOPPED (see the daemon log); "
+                               "the link is not being reconnected: restart the speak-telegram container")
+        if self._link_down is not None:
+            raise RuntimeError(f"telegram link DOWN for {time.monotonic() - self._link_down_at:.0f}s "
+                               f"({self._link_down}); the daemon is reconnecting it, call again shortly")
+        if not self._client.is_connected():
+            raise RuntimeError("telegram link DOWN: the Telegram client is not connected; "
+                               "the daemon reconnects it once Telethon gives up its own retries")
         params = AudioParameters(CALL_RATE, CALL_CHANNELS)
         fd, opener = tempfile.mkstemp(prefix="speak-telegram-opener-", suffix=".wav")
         os.close(fd)

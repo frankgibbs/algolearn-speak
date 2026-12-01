@@ -723,6 +723,25 @@ the phone has signal.
   **Debugging is reactive (owner decision 2026-10-12):** `set_call_debug(True)`
   also turns on the audio-level events (`opener_written`, `audio_in`,
   `audio_out`, `audio_opener_out`); with debug off they are not recorded.
+- **Telegram link recovery (owner decision 2026-12-01):** Telethon reconnects a
+  dropped connection itself, 5 times; when those fail it disconnects for good
+  and nothing reconnected it (2026-12-01: down 11:14Z to a manual restart at
+  19:06Z, calls failing with `MTProtoClientNotConnected`, the container Up).
+  `TelegramLink._supervise_link` watches Telethon's `disconnected` future and,
+  when it resolves, logs `telegram link DOWN: <reason>` at ERROR, then
+  reconnects the same client until it is back: each attempt is logged (WARNING
+  at the start, ERROR when it fails), the wait between attempts doubles from
+  `LINK_RETRY_FIRST_DELAY` (5 s) to `LINK_RETRY_MAX_DELAY` (60 s), and
+  recovery logs `telegram link ready`. Events: `telegram_link_down`,
+  `telegram_link_retry_failed`, `telegram_link_ready` (no call id). While it
+  is down, `call` raises `telegram link DOWN for Ns (<reason>); the daemon is
+  reconnecting it` and dials nothing; it also refuses when the client is not
+  connected, and when supervision itself has stopped (logged at ERROR as
+  `telegram link supervision STOPPED`; only a container restart helps then).
+  Each attempt is capped at `LINK_CONNECT_TIMEOUT` (120 s). A connected call's
+  media is left alone, but Telegram updates in flight during the outage (a
+  remote discard among them) are lost, so such a call can look alive until
+  its media ends. `stop()` cancels the supervision before its own disconnect.
 - **Native crashes:** the daemon enables Python's `faulthandler` (all threads) first
   thing in `main()`, so a SIGSEGV/SIGABRT in ntgcalls, torch or ctranslate2 writes
   every Python thread's stack to `docker logs speak-telegram` before the process

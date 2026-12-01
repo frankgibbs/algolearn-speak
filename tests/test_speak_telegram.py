@@ -36,10 +36,21 @@ USER_ID = 4242
 
 
 class FakeTelethon:
+    """Telethon's connection surface: `disconnected` is a fresh future per successful connect(),
+    resolved by disconnect() or, with an error, by give_up() (Telethon's failed auto-reconnect)."""
     authorized = True
 
+    def __init__(self):
+        self.connects = 0
+        self.disconnects = 0
+        self.fail_connects: list[BaseException] = []   # raised by the next connect() calls, in order
+        self._gone: asyncio.Future | None = None
+
     async def connect(self):
-        pass
+        self.connects += 1
+        if self.fail_connects:
+            raise self.fail_connects.pop(0)
+        self._gone = asyncio.get_running_loop().create_future()
 
     async def is_user_authorized(self):
         return self.authorized
@@ -47,8 +58,21 @@ class FakeTelethon:
     async def get_entity(self, target):
         return SimpleNamespace(id=USER_ID)
 
+    def is_connected(self):
+        return self._gone is not None and not self._gone.done()
+
+    @property
+    def disconnected(self):
+        return asyncio.shield(self._gone)
+
+    def give_up(self, error: BaseException) -> None:
+        """On the loop: Telethon's sender failing its reconnects (mtprotosender._reconnect)."""
+        self._gone.set_exception(error)
+
     async def disconnect(self):
-        pass
+        self.disconnects += 1
+        if self._gone is not None and not self._gone.done():
+            self._gone.set_result(None)
 
 
 class FakeApp:
@@ -579,6 +603,95 @@ class TestStop(unittest.TestCase):
         self.assertEqual(made[0].left, 1)
         self.assertFalse(link._thread.is_alive())
         self.assertTrue(link._loop.is_closed())
+
+    def test_stop_is_not_taken_for_a_lost_link(self):
+        link = tg.TelegramLink("owner", FakeTelethon, lambda c: FakeCalls(c), vad_factory=StubVAD,
+                               vad_preload=lambda: None, pulse=FakePulse())
+        link.start()
+        client = link._client
+        with self.assertNoLogs("speak.telegram", level="WARNING"):
+            link.stop()
+        self.assertEqual((client.connects, client.disconnects), (1, 1))
+
+
+class TestLinkRecovery(LinkCase):
+    """2026-12-01: Telegram reset the connection, Telethon's own reconnects failed ("Connection to
+    Telegram failed 5 time(s)") and it gave up; nothing reconnected it, so calls failed with
+    MTProtoClientNotConnected for 8 hours while the container looked healthy. The link now logs
+    the loss at ERROR, reconnects the same client until it is back, and logs "telegram link ready"."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.multiple(tg, LINK_RETRY_FIRST_DELAY=0.01, LINK_RETRY_MAX_DELAY=0.02)
+        p.start()
+        self.addCleanup(p.stop)
+        self.client = self.link._client
+
+    def give_up(self, error):
+        self.link._loop.call_soon_threadsafe(self.client.give_up, error)
+
+    def test_a_dropped_link_that_telethon_gave_up_on_reconnects_and_logs_an_error(self):
+        self.client.fail_connects = [ConnectionError("Connection to Telegram failed 5 time(s)"), TimeoutError()]
+        with self.assertLogs("speak.telegram", level="INFO") as logs:
+            self.give_up(ConnectionError("Connection to Telegram failed 5 time(s)"))
+            self.wait_until(lambda: any("telegram link ready" in m for m in logs.output))
+        errors = [m for m in logs.output if m.startswith("ERROR:")]
+        self.assertIn("telegram link DOWN: ConnectionError: Connection to Telegram failed 5 time(s)", errors[0])
+        self.assertEqual(sum("reconnect attempt" in m and "failed" in m for m in errors), 2)   # every failed retry
+        self.assertEqual(sum("WARNING:" in m and "reconnect attempt" in m for m in logs.output), 3)
+        self.assertIn("reconnected on attempt 3", next(m for m in logs.output if "telegram link ready" in m))
+        self.assertEqual(self.client.connects, 4)   # start + three attempts, on the same client
+        self.assertEqual(self.client.disconnects, 3)   # the dead client is cleared before every attempt
+        self.assertIsNone(self.link._link_down)
+        names = [e["event"] for e in self.link.events.recent(20)]
+        self.assertEqual(names.count("telegram_link_down"), 1)
+        self.assertEqual(names.count("telegram_link_retry_failed"), 2)
+        self.assertEqual(names.count("telegram_link_ready"), 1)
+        # Calls work again, and a second loss is supervised as well.
+        self.assertEqual(self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00"), tg.ANSWERED)
+        self.link.hang_up()
+        with self.assertLogs("speak.telegram", level="INFO") as logs:
+            self.give_up(ConnectionResetError(104, "Connection reset by peer"))
+            self.wait_until(lambda: any("telegram link ready" in m for m in logs.output))
+        self.assertTrue(logs.output[0].startswith("ERROR:") and "telegram link DOWN" in logs.output[0])
+
+    def test_a_very_long_outage_keeps_retrying(self):
+        # 2 ** 1024 overflows a float: the backoff must not, however many attempts it takes.
+        self.client.fail_connects = [ConnectionError("down")] * 1100
+        with mock.patch.multiple(tg, LINK_RETRY_FIRST_DELAY=0.0, LINK_RETRY_MAX_DELAY=0.0), \
+                self.assertLogs("speak.telegram", level="INFO") as logs:
+            self.give_up(ConnectionError("Connection to Telegram failed 5 time(s)"))
+            self.wait_until(lambda: any("telegram link ready" in m for m in logs.output), timeout=30)
+        self.assertIn("reconnected on attempt 1101", next(m for m in logs.output if "telegram link ready" in m))
+
+    def test_a_cancelled_error_leaking_from_telethon_is_a_failed_attempt(self):
+        self.client.fail_connects = [asyncio.CancelledError()]
+        with self.assertLogs("speak.telegram", level="INFO") as logs:
+            self.give_up(ConnectionError("Connection to Telegram failed 5 time(s)"))
+            self.wait_until(lambda: any("telegram link ready" in m for m in logs.output))
+        self.assertTrue(any("ERROR:" in m and "attempt 1 failed: CancelledError" in m for m in logs.output))
+        self.assertFalse(self.link._link_task.done())
+
+    def test_a_call_refuses_when_supervision_has_stopped(self):
+        with self.assertLogs("speak.telegram", level="ERROR") as logs:
+            self.link._loop.call_soon_threadsafe(self.link._link_task.cancel)
+            self.wait_until(lambda: self.link._link_task.done())
+        self.assertIn("telegram link supervision STOPPED", logs.output[0])
+        with self.assertRaisesRegex(RuntimeError, "supervision has STOPPED"):
+            self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        self.assertEqual(self.calls.plays, [])
+
+    def test_a_call_while_the_link_is_down_says_so_and_dials_nothing(self):
+        self.client.fail_connects = [ConnectionError("down")] * 1000
+        with mock.patch.multiple(tg, LINK_RETRY_FIRST_DELAY=0.05, LINK_RETRY_MAX_DELAY=0.05):
+            self.give_up(ConnectionError("Connection to Telegram failed 5 time(s)"))
+            self.wait_until(lambda: self.link._link_down is not None)
+            with self.assertRaisesRegex(RuntimeError, "telegram link DOWN .*reconnecting"):
+                self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+            self.assertEqual(self.calls.plays, [])
+            self.client.fail_connects = []
+            self.wait_until(lambda: self.link._link_down is None)
+        self.assertEqual(self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00"), tg.ANSWERED)
 
 
 class TestRecord(LinkCase):
