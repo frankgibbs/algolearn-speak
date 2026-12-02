@@ -898,13 +898,17 @@ class SpeakService:
         call = self.key(self.link.info()["generation"])
         authenticated = voiceprint is not None and self._authenticated_call == call
         labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprint, why, authenticated)
-        # Verified by score alone: Frank with every check at ACCEPT. It authenticates the call
-        # (owner decision 2026-12-02, design 12.7) and is the only reply that refines the voiceprint.
-        verified = (labelled.label == spk.OWNER and bool(labelled.checks)
-                    and all(c["passed"] for c in labelled.checks))
-        if verified and not authenticated:
+        # A reply scored as Frank (the label he is shown) authenticates the call (DECISION (Frank,
+        # 2026-12-02), design 12.7); every later reply on it is his, unscored. Labelled Frank means
+        # every chunk at ACCEPT; a segment under its own ACCEPT does not withhold it (2026-12-02:
+        # that gap left a Frank-labelled reply unauthenticated and the rest of the call unverified).
+        scored_owner = labelled.label == spk.OWNER and bool(labelled.checks)
+        if scored_owner and not authenticated:
             self._authenticated_call = call
-            log.info("speaker: call %s authenticated by a verified Frank reply", call)
+            log.info("speaker: call %s authenticated by a Frank reply", call)
+        # Verified (stricter): Frank with every check, segments included, at ACCEPT. Only such a
+        # reply refines the voiceprint (12.6).
+        verified = scored_owner and all(c["passed"] for c in labelled.checks)
         log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
                  authenticated, list(labelled.checks))
         self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,

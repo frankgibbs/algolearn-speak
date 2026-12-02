@@ -1003,12 +1003,51 @@ class TestCallAuthentication(HoldServiceCase):
         self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: unverified (under the Frank threshold"))
         self.assertTrue(self.hear(FAKE_VOICE).startswith("[speaker: Frank]"))
         self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: Frank]"))
-        self.assertTrue(self.hear(self.near(0.5)).startswith("[speaker: not Frank]"))
+        self.assertTrue(self.hear(self.near(0.5)).startswith("[speaker: Frank]"))
         self.assertTrue(self.hear(self.near(0.86), generation=2).startswith("[speaker: unverified"))
         self.assertEqual(self.labels(), [("unverified (under the Frank threshold, not clearly another voice)", False, False),
                                          (spk.OWNER, False, True), (spk.OWNER, True, False),
-                                         (spk.OTHER, True, False),
+                                         (spk.OWNER, True, False),
                                          ("unverified (under the Frank threshold, not clearly another voice)", False, False)])
+
+    def test_the_call_of_2026_12_02_1426_replayed(self):
+        # Call 0f68fd64:2, 14:26 to 14:29 PT (reply clips): the second reply was labelled Frank
+        # though two of its sentences scored under their own ACCEPT, and the call never
+        # authenticated, so five later replies read unverified or mixed. Same segments, scores
+        # in the order they were taken; every reply after the Frank one now reads Frank. The clips'
+        # segments start after the 0.5 s pre-roll (tg.PRE_ROLL_SECONDS); the listen saw them 0.5 s later.
+        replies = [
+            ([(0.0, 1.4), (2.46, 3.66), (4.24, 7.82), (7.92, 10.04)], [0.921, 0.932, 0.928, 0.894]),
+            ([(0.0, 1.88), (2.02, 5.56), (5.72, 6.68), (6.88, 8.22), (8.78, 9.94)], [0.955, 0.933, 0.943]),
+            ([(0.0, 5.08)], [0.946]),
+            ([(0.0, 1.58)], [0.921]),
+            ([(0.0, 0.26)], []),
+            ([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)], [0.953, 0.905, 0.866, 0.858, 0.785]),
+            ([(0.0, 1.42)], []),
+        ]
+        scores: list[float] = []
+        self.engines.embed = lambda audio: self.near(scores.pop(0))
+        texts = []
+        for spans, taken in replies:
+            scores[:] = taken
+            spans = [(0.0 if i == 0 else a + 0.5, b + 0.5) for i, (a, b) in enumerate(spans)]
+            segments = [spk.Segment(a, b, f" s{i}.") for i, (a, b) in enumerate(spans)]
+            audio = np.zeros(int(spans[-1][1] * d.STT_RATE), dtype=np.float32)
+            text = "".join(s.text for s in segments).strip()
+            with mock.patch.object(self.svc, "_capture", return_value=(audio, segments, text)):
+                texts.append(self.svc.listen(self.sess, 30, 2.0, 10)["text"])
+            if len(texts) > 2:
+                self.assertEqual(scores, taken, "a reply on an authenticated call was scored")
+        self.assertTrue(texts[0].startswith("[speaker: unverified (under the Frank threshold"), texts[0])
+        events = [f for e, f in self.link.events if e == spk.LABEL_EVENT]
+        self.assertEqual([c["score"] for c in events[1]["checks"]], [0.955, 0.933, 0.943])
+        self.assertEqual([c["passed"] for c in events[1]["checks"]], [True, False, False])
+        for text in texts[1:]:
+            self.assertTrue(text.startswith("[speaker: Frank]\n"), text)
+        self.assertEqual([c["score"] for c in events[0]["checks"]], [0.921, 0.932, 0.928, 0.894])
+        self.assertEqual(self.labels(), [("unverified (under the Frank threshold, not clearly another voice)", False, False),
+                                         (spk.OWNER, False, False)] + [(spk.OWNER, True, False)] * 5)
+        self.assertEqual(self.svc._authenticated_call, self.svc.key(self.link.info()["generation"]))
 
     def test_a_new_voiceprint_ends_the_calls_authentication(self):
         self.hear(FAKE_VOICE)

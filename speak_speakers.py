@@ -175,14 +175,14 @@ def label_transcript(audio: np.ndarray, segments: Sequence[Segment], words: str,
                      embed: Callable[[np.ndarray], np.ndarray], voiceprint: np.ndarray | None,
                      why_no_voiceprint: str | None, authenticated: bool = False) -> Labelled:
     """The transcript `words` with its speaker label. `voiceprint` None: unverified with
-    `why_no_voiceprint`. Each chunk is scored: under REJECT every segment of it is "not Frank";
-    at ACCEPT for its length, or anywhere at or above REJECT once the call is `authenticated`
-    (owner decision 2026-12-02, design 12.7: a call with a verified Frank reply is his; only a
-    clearly different voice is marked), it is the owner's; otherwise UNSURE. In a chunk of
-    several segments that is not "not Frank", each segment of at least SEGMENT_MIN_SECONDS is
-    scored alone and is "not Frank" under REJECT, else the chunk's label. A reply of under
-    MIN_VERIFY_SECONDS of speech is not scored: Frank on an authenticated call, else unverified
-    (too short). One label when every segment agrees (all UNSURE: unverified, under the Frank
+    `why_no_voiceprint`. On an `authenticated` call every reply is Frank and nothing is scored
+    (DECISION (Frank, 2026-12-02), design 12.7: once a call is authenticated, every later reply
+    on it reads Frank, with no re-verification, short replies included). Otherwise each chunk is
+    scored: under REJECT every segment of it is "not Frank"; at ACCEPT for its length it is the
+    owner's; otherwise UNSURE. In a chunk of several segments that is not "not Frank", each
+    segment of at least SEGMENT_MIN_SECONDS is scored alone and is "not Frank" under REJECT,
+    else the chunk's label. A reply of under MIN_VERIFY_SECONDS of speech is not scored:
+    unverified (too short). One label when every segment agrees (all UNSURE: unverified, under the Frank
     threshold), else mixed with a line per run ("Frank: ", "not Frank: ", "unverified: "). An
     embedding that raises or a score that is not finite makes the whole reply unverified, naming
     the error; the words are returned either way."""
@@ -201,11 +201,11 @@ def label_transcript(audio: np.ndarray, segments: Sequence[Segment], words: str,
 
     if voiceprint is None:
         return plain(unverified(why_no_voiceprint or "no voiceprint"))
+    if authenticated:
+        return plain(OWNER)
     chunks = chunks_of(segments, len(audio) / RATE)
     speech = sum(c.seconds for c in chunks)
     if speech < MIN_VERIFY_SECONDS:
-        if authenticated:
-            return plain(OWNER)
         return plain(unverified(f"too little speech to verify: {speech:.1f}s"))
     names: list[tuple[str, str]] = []           # (label, text) per segment
     try:
@@ -214,7 +214,7 @@ def label_transcript(audio: np.ndarray, segments: Sequence[Segment], words: str,
             value = score("chunk", c.spans, c.seconds, threshold)
             if value < REJECT:
                 chunk_name = OTHER
-            elif value >= threshold or authenticated:
+            elif value >= threshold:
                 chunk_name = OWNER
             else:
                 chunk_name = UNSURE

@@ -1106,7 +1106,8 @@ What Frank decided on the call of 2026-12-02: verify him per call, not per
 command. Once a call has a verified Frank reply, the call is authenticated, and
 his later replies on it, short ones and ones that would have been "mixed"
 included, need no re-verifying. A clearly different voice in between still
-shows as "not Frank". He also asked that the enrolment capture stop as soon as
+shows as "not Frank" (superseded the same afternoon: see the amendment below).
+He also asked that the enrolment capture stop as soon as
 it has enough speech (his enrolment ran 98 s with no chime against a
 documented 75 s).
 
@@ -1130,19 +1131,37 @@ The builder's design (`label_transcript`, `speak_speakers.py:168`):
   2 s is scored alone and is "not Frank" under REJECT; every other segment,
   short ones included, takes the chunk's label. No "unverified" for a short
   sentence inside a passing chunk.
-- **Authenticated call.** The daemon keeps the key of the call whose reply was
-  verified as Frank by score (label Frank, every check at ACCEPT;
-  `speak_telegram_daemon.py:894`, `:901`). On that call a chunk at REJECT or
-  more is Frank, and a reply under 2 s of speech is Frank without a check. A
-  new call starts unauthenticated, and so does the current one after
-  `enrol_voice` replaces the voiceprint. With no voiceprint nothing is
-  authenticated. The `speaker_label` event records `authenticated` and
-  `verified` beside the checks.
-- **Risk:** on an authenticated call, another voice is labelled Frank when it
-  scores 0.80 or more: about 26% of other speakers' 3 s chunks in 12.4. The
-  per-call rule trades that for not re-asking Frank on every short reply, as
-  he decided. A voice under 0.80 (74% of other speakers' chunks) is still "not
-  Frank".
+- **Authenticated call (as amended 2026-12-02 afternoon, below).** The daemon
+  keeps the key of the call whose reply was labelled Frank by score (label
+  Frank with at least one check; `_listen` in `speak_telegram_daemon.py`). On
+  that call every later reply is Frank and is not scored. A new call starts
+  unauthenticated, and so does the current one after `enrol_voice` replaces
+  the voiceprint. With no voiceprint nothing is authenticated. The
+  `speaker_label` event records `authenticated` and `verified` beside the
+  checks; `verified` (every check, segments included, at ACCEPT) is stricter
+  and is what refines the voiceprint (12.6).
+- **Risk:** on an authenticated call, any other voice is labelled Frank. The
+  per-call rule trades that for never re-asking Frank on that call, as he
+  decided.
+
+**Amendment (DECISION (Frank, 2026-12-02, about 14:05 PT)).** Once a call is
+authenticated, every later reply on that call reads Frank, with no
+re-verification, short replies included. This replaces "a clearly different
+voice in between still shows as not Frank" above.
+
+Why (Verified, reply clips of call `0f68fd64:2`, 14:26 to 14:29 PT): the
+14:26:46 reply was labelled Frank (its 9.4 s chunk scored 0.955 at ACCEPT
+0.943) but two of its sentences scored alone 0.933 and 0.943, under their own
+ACCEPT (0.955, 0.958). Authentication then required every check, segments
+included, at ACCEPT, so the call was never authenticated, though Frank saw
+"Frank". The next five replies were "unverified" (scores 0.946 and 0.921,
+then 0.8 s and 1.9 s of speech) and one was "mixed" with a "not Frank" line:
+his own sentence scored 0.785, under REJECT. The fix: a reply labelled Frank
+by score authenticates the call, and an authenticated call is not scored.
+Consequence: a reply on an authenticated call has no checks, so it is never
+`verified` and does not refine the voiceprint (12.6); at most the reply that
+authenticates a call refines it, and only when its segment checks pass too.
+Its reply clip (12.8) is kept with no scores; the clips are scored locally.
 - **What sessions are told:** the server instructions and the speaker note
   (`speak_server.py`) say he is verified per call and not to re-check him on
   that call.

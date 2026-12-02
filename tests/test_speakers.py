@@ -158,18 +158,23 @@ class TestLabels(unittest.TestCase):
         self.assertEqual(labelled.label, spk.OTHER)
 
     def test_an_authenticated_call_needs_no_reverifying(self):
-        # Owner decision 2026-12-02 (12.7): once a call has a verified Frank reply, a short reply
-        # or one under ACCEPT is his; only a clearly different voice (under REJECT) is not.
+        # DECISION (Frank, 2026-12-02, 12.7 amendment): once a call is authenticated, every later
+        # reply on it reads Frank, with no re-verification, short replies included.
         self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 0.7, "Yep.")], "Yep.", authenticated=True).text,
                          "[speaker: Frank]\nYep.")
         self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 0.7, "Yep.")], "Yep.").label,
                          "unverified (too little speech to verify: 0.7s)")
         between = lambda a: at_score(0.86)
         self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 5)], embed=between, authenticated=True).label, spk.OWNER)
-        self.assertEqual(self.label(marked((5, 2.0)), [seg(0, 5)], authenticated=True).label, spk.OTHER)
+        self.assertEqual(self.label(marked((5, 2.0)), [seg(0, 5)], authenticated=True).label, spk.OWNER)
         audio = marked((4, 1.0), (4, 2.0))
-        labelled = self.label(audio, [seg(0, 4, "mine"), seg(4, 8, "hers")], authenticated=True)
-        self.assertEqual(labelled.text, "[speaker: mixed]\nFrank: mine\nnot Frank: hers")
+        labelled = self.label(audio, [seg(0, 4, "mine"), seg(4, 8, "hers")], "mine hers", authenticated=True)
+        self.assertEqual(labelled.text, "[speaker: Frank]\nmine hers")
+        self.assertEqual(labelled.checks, ())
+
+        def never(a):
+            raise AssertionError("an authenticated call is not scored")
+        self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 5)], embed=never, authenticated=True).label, spk.OWNER)
 
     def test_no_voiceprint_is_never_authenticated(self):
         labelled = self.label(marked((5, 1.0)), [seg(0, 0.7)], voiceprint=None, why="no voiceprint enrolled",
