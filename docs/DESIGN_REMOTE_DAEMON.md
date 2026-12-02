@@ -1038,9 +1038,11 @@ The builder's design (Verified against the code at commit time):
   far", and the daemon status shows the progress.
 - **Refinement after enrolment.** Only a reply verified as Frank by its own
   scores (label Frank with every check at ACCEPT, not a reply labelled Frank
-  by the per-call rule of 12.7) refines the voiceprint (`_refine`, `:643`).
-  Each of its windows must score at least ACCEPT at 3 s (0.934,
-  `REFINE_MIN_SCORE`) against the anchor: the voiceprint as enrolled (by
+  by the per-call rule of 12.7) refines the voiceprint, on an authenticated
+  call too, where every reply is scored (12.7, second amendment) (`_refine`,
+  `speak_speakers.py:665`). Each of its windows must score at least ACCEPT at
+  3 s (`accept_for(REFINE_MIN_SCORE)`: 0.934 when this was built, 0.957 since
+  the 12.9 table) against the anchor: the voiceprint as enrolled (by
   `enrol_voice` or by promotion), which refinement never changes. The
   voiceprint becomes the normalized sum of the anchor weighted by its window
   count and the refinement windows (the newest 200). An explicit enrolment
@@ -1070,7 +1072,8 @@ The leave-one-out median of promoted pools: clean p5 0.959, median 0.968; at
 40% another voice median 0.955; at 50%, 0.946. `PASSIVE_MIN_MEDIAN` 0.95 was
 set from this to refuse the high-share pools. A whole call of another voice
 blocked promotion for 38 of 40 speakers; the 2 that passed are near-identical
-voices to this model. Refinement gate: the owner's held-out windows pass 0.934
+voices to this model. Refinement gate, at 0.934 (before the
+12.9 table raised it to 0.957): the owner's held-out windows passed it
 90.7% of the time, other speakers' 0.92%.
 
 Risks and guards:
@@ -1082,8 +1085,9 @@ Risks and guards:
   example someone else answering his phone on two calls) is promoted as theirs.
   Then Frank's own replies come back "unverified" or "not Frank", which shows
   the problem; the fix is `enrol_voice` with him, which replaces it.
-- **Drift by refinement.** Each refinement window must pass 0.934 against the
-  fixed anchor (a 0.92% pass rate for other voices), and only replies verified
+- **Drift by refinement.** Each refinement window must pass accept_for(3 s)
+  (0.957 since 12.9; at 0.934, other voices passed 0.92% of the time) against the
+  fixed anchor, and only replies verified
   by score refine. The anchor never moves, so the print cannot walk away from
   the enrolment one window at a time.
 - **The daemon's own voice.** If the phone's echo cancellation lets the
@@ -1106,7 +1110,10 @@ What Frank decided on the call of 2026-12-02: verify him per call, not per
 command. Once a call has a verified Frank reply, the call is authenticated, and
 his later replies on it, short ones and ones that would have been "mixed"
 included, need no re-verifying. A clearly different voice in between still
-shows as "not Frank" (superseded the same afternoon: see the amendment below).
+shows as "not Frank". (Changed twice the same afternoon: at about 14:05 PT
+later replies stopped being scored, and at about 14:45 PT they are scored
+again, grey-zone and short ones reading Frank: see the two amendments below,
+the second of which is current.)
 He also asked that the enrolment capture stop as soon as
 it has enough speech (his enrolment ran 98 s with no chime against a
 documented 75 s).
@@ -1119,7 +1126,7 @@ passing, because a sentence under 2 s inside a passing chunk was labelled
 "unverified"; a 0.7 s "Yep" was "too little speech". The 3 s impostor scores
 of 12.4: median 0.665, p90 0.875, p99 0.933; 26% of them are 0.80 or more.
 
-The builder's design (`label_transcript`, `speak_speakers.py:168`):
+The builder's design (`label_transcript`, `speak_speakers.py:174`):
 - **REJECT = 0.80** (`speak_speakers.py:64`). Under it a chunk, or a sentence
   of 2 s or more, is "not Frank": clearly another voice. No LibriSpeech target
   chunk of 3 s scored under 0.80 and Frank's lowest real reply scored 0.860.
@@ -1134,15 +1141,28 @@ The builder's design (`label_transcript`, `speak_speakers.py:168`):
 - **Authenticated call (as amended 2026-12-02 afternoon, below).** The daemon
   keeps the key of the call whose reply was labelled Frank by score (label
   Frank with at least one check; `_listen` in `speak_telegram_daemon.py`). On
-  that call every later reply is Frank and is not scored. A new call starts
+  that call every later reply is still scored (second amendment, below): a
+  chunk at or above REJECT is Frank, a reply under 2 s of speech is Frank, and
+  a chunk, or a sentence of 2 s or more, under REJECT is "not Frank". A new call starts
   unauthenticated, and so does the current one after `enrol_voice` replaces
   the voiceprint. With no voiceprint nothing is authenticated. The
   `speaker_label` event records `authenticated` and `verified` beside the
   checks; `verified` (every check, segments included, at ACCEPT) is stricter
   and is what refines the voiceprint (12.6).
-- **Risk:** on an authenticated call, any other voice is labelled Frank. The
-  per-call rule trades that for never re-asking Frank on that call, as he
-  decided.
+- **Risk:** on an authenticated call, another voice that scores at or above
+  REJECT (26% of 3 s impostor windows in 12.4), says under 2 s in all, or
+  says a sentence under 2 s inside a chunk that reads Frank, is labelled
+  Frank. The per-call rule trades that for never re-asking Frank on
+  that call, as he decided.
+- **What sessions are told:** the server instructions and the speaker note
+  (`speak_server.py`) say he is verified per call and not to re-check him on
+  that call.
+- **Enrolment capture.** `_capture` (`speak_telegram.py:1607`) counted the
+  maximum from the ear opening plus the start timeout (30 + 75 = 105 s), which
+  is why the enrolment ran 98 s. It now counts `max_seconds` from the start of
+  speech for every capture, and `ENROL_MAX_SECONDS` is 45
+  (`speak_protocol.py:110`): about 40 s of speech with his pauses, twice the
+  20 s minimum, then the chime. It still ends sooner after 4 s of silence.
 
 **Amendment (DECISION (Frank, 2026-12-02, about 14:05 PT)).** Once a call is
 authenticated, every later reply on that call reads Frank, with no
@@ -1157,21 +1177,44 @@ included, at ACCEPT, so the call was never authenticated, though Frank saw
 "Frank". The next five replies were "unverified" (scores 0.946 and 0.921,
 then 0.8 s and 1.9 s of speech) and one was "mixed" with a "not Frank" line:
 his own sentence scored 0.785, under REJECT. The fix: a reply labelled Frank
-by score authenticates the call, and an authenticated call is not scored.
-Consequence: a reply on an authenticated call has no checks, so it is never
-`verified` and does not refine the voiceprint (12.6); at most the reply that
-authenticates a call refines it, and only when its segment checks pass too.
-Its reply clip (12.8) is kept with no scores; the clips are scored locally.
-- **What sessions are told:** the server instructions and the speaker note
-  (`speak_server.py`) say he is verified per call and not to re-check him on
-  that call.
-- **Enrolment capture.** `_capture` (`speak_telegram.py:1607`) counted the
-  maximum from the ear opening plus the start timeout (30 + 75 = 105 s), which
-  is why the enrolment ran 98 s. It now counts `max_seconds` from the start of
-  speech for every capture, and `ENROL_MAX_SECONDS` is 45
-  (`speak_protocol.py:110`): about 40 s of speech with his pauses, twice the
-  20 s minimum, then the chime. It still ends sooner after 4 s of silence.
+by score authenticates the call (still current), and an authenticated call is
+not scored (superseded by the second amendment). Consequence, also superseded
+by the second amendment: a reply on an authenticated call had no checks, so it
+was never `verified` and did not refine the voiceprint (12.6), and its reply
+clip (12.8) was kept with no scores.
 
+**Second amendment (DECISION (Frank, 2026-12-02, about 14:45 PT)).** He wants
+to know if someone else talks on the call. This replaces "on that call every
+later reply reads Frank, with no re-verification" of the first amendment;
+"a reply labelled Frank by score authenticates the call" stays.
+- Once a call is authenticated, every later reply is still scored.
+- A chunk in the grey zone (at or above REJECT 0.80, under ACCEPT for its
+  length) reads Frank; a reply with too little speech to verify (under 2 s)
+  reads Frank.
+- Only a chunk clearly under REJECT reads "not Frank"; inside a chunk that is
+  not, a sentence of 2 s or more scored alone under REJECT reads "not Frank",
+  so a reply can be "mixed" with "Frank" and "not Frank" lines. On an
+  authenticated call no line reads "unverified", except a model error, which
+  makes the whole reply unverified as before.
+- Before authentication, labelling is unchanged.
+- Passive refinement (12.6) runs on every reply that clears its existing bar,
+  on authenticated calls too: the reply is `verified` (labelled Frank with
+  every check, segments included, at ACCEPT) and each of its 3 s windows
+  scores at least `accept_for(3 s)` (0.957) against the anchor. A grey-zone,
+  too-short, "mixed" or "not Frank" reply is never `verified`, so no "not
+  Frank" chunk reaches the voiceprint.
+
+Consequence (Verified in code: the logged scores of the 14:26 to 14:29 replies
+of call `0f68fd64:2` replayed through the daemon with a mocked embedding in
+`tests/test_hold.py`, not the audio re-scored): the 14:26:46 reply
+authenticates the call; the next replies read Frank (scores 0.946 and 0.921,
+then 0.8 s and 1.9 s of speech), and the one with Frank's own sentence at
+0.785 reads "mixed" with that sentence on a "not Frank" line. With REJECT at
+0.80, his own speech can still show as "not Frank" on a bad line.
+
+Sessions are told (`speak_server.py` speaker note) that a later reply on an
+authenticated call reads Frank unless it is clearly a different voice; a model
+error still reads "unverified" there, as everywhere (no fallback to Frank).
 
 ### 12.8 Reply audio for recalibration (DECISION (Frank, 2026-12-02))
 

@@ -977,8 +977,9 @@ class TestClient(unittest.TestCase):
 
 
 class TestCallAuthentication(HoldServiceCase):
-    """Owner decision 2026-12-02 (design 12.7): verify him per call, not per command. A verified
-    Frank reply authenticates its call; later replies on it are his unless clearly another voice."""
+    """Owner decision 2026-12-02 (design 12.7): verify him per call, not per command. A Frank
+    reply authenticates its call; later replies on it are still scored and read Frank unless a
+    chunk or sentence is clearly another voice (DECISION (Frank, 2026-12-02, about 14:45 PT))."""
 
     def near(self, score: float) -> np.ndarray:
         other = np.zeros(spk.EMBEDDING_DIM, dtype=np.float32)
@@ -1003,28 +1004,17 @@ class TestCallAuthentication(HoldServiceCase):
         self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: unverified (under the Frank threshold"))
         self.assertTrue(self.hear(FAKE_VOICE).startswith("[speaker: Frank]"))
         self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: Frank]"))
-        self.assertTrue(self.hear(self.near(0.5)).startswith("[speaker: Frank]"))
+        self.assertTrue(self.hear(self.near(0.5)).startswith("[speaker: not Frank]"))
         self.assertTrue(self.hear(self.near(0.86), generation=2).startswith("[speaker: unverified"))
         self.assertEqual(self.labels(), [("unverified (under the Frank threshold, not clearly another voice)", False, False),
                                          (spk.OWNER, False, True), (spk.OWNER, True, False),
-                                         (spk.OWNER, True, False),
+                                         (spk.OTHER, True, False),
                                          ("unverified (under the Frank threshold, not clearly another voice)", False, False)])
 
-    def test_the_call_of_2026_12_02_1426_replayed(self):
-        # Call 0f68fd64:2, 14:26 to 14:29 PT (reply clips): the second reply was labelled Frank
-        # though two of its sentences scored under their own ACCEPT, and the call never
-        # authenticated, so five later replies read unverified or mixed. Same segments, scores
-        # in the order they were taken; every reply after the Frank one now reads Frank. The clips'
-        # segments start after the 0.5 s pre-roll (tg.PRE_ROLL_SECONDS); the listen saw them 0.5 s later.
-        replies = [
-            ([(0.0, 1.4), (2.46, 3.66), (4.24, 7.82), (7.92, 10.04)], [0.921, 0.932, 0.928, 0.894]),
-            ([(0.0, 1.88), (2.02, 5.56), (5.72, 6.68), (6.88, 8.22), (8.78, 9.94)], [0.955, 0.933, 0.943]),
-            ([(0.0, 5.08)], [0.946]),
-            ([(0.0, 1.58)], [0.921]),
-            ([(0.0, 0.26)], []),
-            ([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)], [0.953, 0.905, 0.866, 0.858, 0.785]),
-            ([(0.0, 1.42)], []),
-        ]
+    def replay(self, replies) -> list[str]:
+        """Each reply (Whisper spans as in its clip, scores in the order they are taken) through
+        listen; asserts every score was taken. The clips' segments start after the 0.5 s pre-roll
+        (tg.PRE_ROLL_SECONDS); the listen saw them 0.5 s later."""
         scores: list[float] = []
         self.engines.embed = lambda audio: self.near(scores.pop(0))
         texts = []
@@ -1036,18 +1026,72 @@ class TestCallAuthentication(HoldServiceCase):
             text = "".join(s.text for s in segments).strip()
             with mock.patch.object(self.svc, "_capture", return_value=(audio, segments, text)):
                 texts.append(self.svc.listen(self.sess, 30, 2.0, 10)["text"])
-            if len(texts) > 2:
-                self.assertEqual(scores, taken, "a reply on an authenticated call was scored")
+            self.assertEqual(scores, [], "a score was not taken")
+        return texts
+
+    def test_the_call_of_2026_12_02_1426_replayed(self):
+        # Call 0f68fd64:2, 14:26 to 14:29 PT (reply clips): the second reply was labelled Frank
+        # though two of its sentences scored under their own ACCEPT, and the call never
+        # authenticated, so five later replies read unverified or mixed. Same segments, scores
+        # in the order they were taken. DECISION (Frank, 2026-12-02, about 14:45 PT): the Frank
+        # reply authenticates the call; every later reply is still scored; the grey-zone and
+        # too-short ones read Frank; only the sentence under REJECT (0.785) reads "not Frank".
+        texts = self.replay([
+            ([(0.0, 1.4), (2.46, 3.66), (4.24, 7.82), (7.92, 10.04)], [0.921, 0.932, 0.928, 0.894]),
+            ([(0.0, 1.88), (2.02, 5.56), (5.72, 6.68), (6.88, 8.22), (8.78, 9.94)], [0.955, 0.933, 0.943]),
+            ([(0.0, 5.08)], [0.946]),
+            ([(0.0, 1.58)], [0.921]),
+            ([(0.0, 0.26)], []),
+            ([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)], [0.953, 0.905, 0.866, 0.858, 0.785]),
+            ([(0.0, 1.42)], []),
+        ])
         self.assertTrue(texts[0].startswith("[speaker: unverified (under the Frank threshold"), texts[0])
         events = [f for e, f in self.link.events if e == spk.LABEL_EVENT]
         self.assertEqual([c["score"] for c in events[1]["checks"]], [0.955, 0.933, 0.943])
         self.assertEqual([c["passed"] for c in events[1]["checks"]], [True, False, False])
-        for text in texts[1:]:
-            self.assertTrue(text.startswith("[speaker: Frank]\n"), text)
         self.assertEqual([c["score"] for c in events[0]["checks"]], [0.921, 0.932, 0.928, 0.894])
+        for i in (1, 2, 3, 4, 6):
+            self.assertTrue(texts[i].startswith("[speaker: Frank]\n"), texts[i])
+        self.assertEqual(texts[5], "[speaker: mixed]\nFrank: s0. s1. s2.\nnot Frank: s3.")
+        # The grey-zone replies were scored on the authenticated call; the short ones were not.
+        self.assertEqual([[c["score"] for c in f["checks"]] for f in events[2:]],
+                         [[0.946], [0.921], [], [0.953, 0.905, 0.866, 0.858, 0.785], []])
         self.assertEqual(self.labels(), [("unverified (under the Frank threshold, not clearly another voice)", False, False),
-                                         (spk.OWNER, False, False)] + [(spk.OWNER, True, False)] * 5)
+                                         (spk.OWNER, False, False), (spk.OWNER, True, False), (spk.OWNER, True, False),
+                                         (spk.OWNER, True, False), (spk.MIXED, True, False), (spk.OWNER, True, False)])
         self.assertEqual(self.svc._authenticated_call, self.svc.key(self.link.info()["generation"]))
+
+    def test_a_clearly_other_voice_on_an_authenticated_call_reads_not_frank(self):
+        self.assertTrue(self.hear(FAKE_VOICE).startswith("[speaker: Frank]"))
+        self.assertTrue(self.hear(self.near(spk.REJECT - 0.01)).startswith("[speaker: not Frank]\n"))
+        self.assertTrue(self.hear(self.near(spk.REJECT + 0.01)).startswith("[speaker: Frank]\n"))
+        self.assertEqual(self.labels(), [(spk.OWNER, False, True), (spk.OTHER, True, False), (spk.OWNER, True, False)])
+
+    def test_refinement_on_an_authenticated_call_takes_only_verified_replies(self):
+        # 12.6 and 12.7: replies on an authenticated call are scored, so one that clears every
+        # check refines the print; grey-zone, too-short, mixed and "not Frank" replies never do.
+        offered: list[bool] = []
+        learn = self.svc.voiceprints.learn
+
+        def spy(call, verified, windows):
+            offered.append(verified)
+            return learn(call, verified, windows)
+        self.svc.voiceprints.learn = spy
+        self.hear(FAKE_VOICE)                                    # authenticates, verified
+        refined = [f for e, f in self.link.events if e == spk.LEARN_EVENT]
+        self.assertEqual([f["action"] for f in refined], ["refined"])
+        self.hear(self.near(0.86))                               # grey zone: Frank, not verified
+        self.hear(self.near(0.5))                                # not Frank
+        self.assertTrue(self.replay([([(0.0, 1.0)], [])])[0].startswith("[speaker: Frank]"))   # too short: not verified
+        texts = self.replay([([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)],
+                              [0.99, 0.99, 0.99, 0.99, 0.5])])  # mixed: passing chunks, one sentence under REJECT
+        self.assertTrue(texts[0].startswith("[speaker: mixed]"), texts[0])
+        self.hear(FAKE_VOICE)                                    # verified on the authenticated call
+        self.assertEqual(offered, [True, False, False, False, False, True])
+        self.assertEqual(self.labels(), [(spk.OWNER, False, True), (spk.OWNER, True, False), (spk.OTHER, True, False),
+                                         (spk.OWNER, True, False), (spk.MIXED, True, False), (spk.OWNER, True, True)])
+        refined = [f for e, f in self.link.events if e == spk.LEARN_EVENT]
+        self.assertEqual([f["action"] for f in refined], ["refined", "refined"])
 
     def test_a_new_voiceprint_ends_the_calls_authentication(self):
         self.hear(FAKE_VOICE)

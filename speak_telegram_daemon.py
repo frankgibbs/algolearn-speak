@@ -899,15 +899,18 @@ class SpeakService:
         authenticated = voiceprint is not None and self._authenticated_call == call
         labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprint, why, authenticated)
         # A reply scored as Frank (the label he is shown) authenticates the call (DECISION (Frank,
-        # 2026-12-02), design 12.7); every later reply on it is his, unscored. Labelled Frank means
-        # every chunk at ACCEPT; a segment under its own ACCEPT does not withhold it (2026-12-02:
-        # that gap left a Frank-labelled reply unauthenticated and the rest of the call unverified).
+        # 2026-12-02), design 12.7). Before authentication, labelled Frank means every chunk at
+        # ACCEPT; a segment under its own ACCEPT does not withhold it (2026-12-02: that gap left a
+        # Frank-labelled reply unauthenticated and the rest of the call unverified). Later replies
+        # are still scored: grey-zone and too-short ones read Frank, a chunk or sentence under
+        # REJECT reads "not Frank" (DECISION (Frank, 2026-12-02, about 14:45 PT)).
         scored_owner = labelled.label == spk.OWNER and bool(labelled.checks)
         if scored_owner and not authenticated:
             self._authenticated_call = call
             log.info("speaker: call %s authenticated by a Frank reply", call)
-        # Verified (stricter): Frank with every check, segments included, at ACCEPT. Only such a
-        # reply refines the voiceprint (12.6).
+        # Verified (stricter): Frank with every check, segments included, at ACCEPT, on an
+        # authenticated call too. Only such a reply refines the voiceprint (12.6), so a grey-zone,
+        # too-short, mixed or "not Frank" reply never does.
         verified = scored_owner and all(c["passed"] for c in labelled.checks)
         log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
                  authenticated, list(labelled.checks))

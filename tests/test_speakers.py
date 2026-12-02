@@ -157,24 +157,55 @@ class TestLabels(unittest.TestCase):
         labelled = self.label(marked((5, 1.0)), [seg(0, 5)], embed=lambda a: at_score(spk.REJECT - 0.001))
         self.assertEqual(labelled.label, spk.OTHER)
 
-    def test_an_authenticated_call_needs_no_reverifying(self):
-        # DECISION (Frank, 2026-12-02, 12.7 amendment): once a call is authenticated, every later
-        # reply on it reads Frank, with no re-verification, short replies included.
+    def test_an_authenticated_call_is_still_scored(self):
+        # DECISION (Frank, 2026-12-02, about 14:45 PT; 12.7): once a call is authenticated, every
+        # later reply is still scored. Grey zone (REJECT to ACCEPT) and too short read Frank; only
+        # a chunk, or a sentence of 2 s or more, under REJECT reads "not Frank".
         self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 0.7, "Yep.")], "Yep.", authenticated=True).text,
                          "[speaker: Frank]\nYep.")
         self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 0.7, "Yep.")], "Yep.").label,
                          "unverified (too little speech to verify: 0.7s)")
-        between = lambda a: at_score(0.86)
-        self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 5)], embed=between, authenticated=True).label, spk.OWNER)
-        self.assertEqual(self.label(marked((5, 2.0)), [seg(0, 5)], authenticated=True).label, spk.OWNER)
+        for score in (spk.REJECT, 0.86, spk.accept_for(5.0) - 0.001):
+            labelled = self.label(marked((5, 1.0)), [seg(0, 5)], embed=lambda a: at_score(score), authenticated=True)
+            self.assertEqual(labelled.label, spk.OWNER, score)
+            self.assertEqual([c["passed"] for c in labelled.checks], [False])
+        labelled = self.label(marked((5, 1.0)), [seg(0, 5)], embed=lambda a: at_score(spk.REJECT - 0.001),
+                              authenticated=True)
+        self.assertEqual(labelled.text, "[speaker: not Frank]\nwords")
+        self.assertEqual(self.label(marked((5, 2.0)), [seg(0, 5)], authenticated=True).label, spk.OTHER)
+
+    def test_another_voice_on_an_authenticated_call_reads_not_frank_in_a_mixed_split(self):
         audio = marked((4, 1.0), (4, 2.0))
         labelled = self.label(audio, [seg(0, 4, "mine"), seg(4, 8, "hers")], "mine hers", authenticated=True)
-        self.assertEqual(labelled.text, "[speaker: Frank]\nmine hers")
+        self.assertEqual(labelled.text, "[speaker: mixed]\nFrank: mine\nnot Frank: hers")
+        # A grey-zone chunk with a 2 s sentence under REJECT: the chunk's other sentences read
+        # Frank, never "unverified"; the low sentence reads "not Frank".
+        scores = iter([0.90, 0.88, 0.79])
+        labelled = self.label(marked((5, 1.0)), [seg(0, 3, "mine."), seg(3, 5, "hers.")], "mine. hers.",
+                              embed=lambda a: at_score(next(scores)), authenticated=True)
+        self.assertEqual(labelled.text, "[speaker: mixed]\nFrank: mine.\nnot Frank: hers.")
+        self.assertEqual([(c["kind"], c["score"]) for c in labelled.checks], [("chunk", 0.9), ("segment", 0.88), ("segment", 0.79)])
+
+    def test_two_chunks_on_an_authenticated_call_grey_and_under_reject(self):
+        scores = iter([0.90, 0.70])
+        labelled = self.label(marked((4, 1.0), (4, 2.0)), [seg(0, 4, "mine"), seg(4, 8, "hers")], "mine hers",
+                              embed=lambda a: at_score(next(scores)), authenticated=True)
+        self.assertEqual(labelled.text, "[speaker: mixed]\nFrank: mine\nnot Frank: hers")
+        self.assertEqual([c["kind"] for c in labelled.checks], ["chunk", "chunk"])
+
+    def test_a_non_finite_score_on_an_authenticated_call_is_unverified(self):
+        with self.assertLogs("speak.speakers", "ERROR"):
+            labelled = self.label(marked((5, 1.0)), [seg(0, 5)], embed=lambda a: np.zeros(spk.EMBEDDING_DIM),
+                                  authenticated=True)
+        self.assertTrue(labelled.label.startswith("unverified (verification failed: non-finite score"), labelled.label)
         self.assertEqual(labelled.checks, ())
 
-        def never(a):
-            raise AssertionError("an authenticated call is not scored")
-        self.assertEqual(self.label(marked((5, 1.0)), [seg(0, 5)], embed=never, authenticated=True).label, spk.OWNER)
+    def test_a_failing_model_on_an_authenticated_call_is_unverified(self):
+        def broken(audio):
+            raise RuntimeError("CUDA out of memory")
+        with self.assertLogs("speak.speakers", "ERROR"):
+            labelled = self.label(marked((5, 1.0)), [seg(0, 5)], embed=broken, authenticated=True)
+        self.assertEqual(labelled.label, "unverified (verification failed: RuntimeError: CUDA out of memory)")
 
     def test_no_voiceprint_is_never_authenticated(self):
         labelled = self.label(marked((5, 1.0)), [seg(0, 0.7)], voiceprint=None, why="no voiceprint enrolled",
