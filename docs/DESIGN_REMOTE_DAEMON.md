@@ -1200,3 +1200,77 @@ The builder's design (`ReplyClips`, `speak_speakers.py`; `_keep_clip`,
   reply verified by score (every check at ACCEPT) and only its windows that
   reach the refine threshold against the anchor, so the recalibration does not
   need learning paused.
+
+### 12.9 Voiceprint from reply clips, ACCEPT re-tuned to it (DECISION (Frank, 2026-12-02))
+
+DECISION (Frank, 2026-12-02): B58 print plus re-tuned pass marks. The voiceprint is
+re-enrolled from his B58 monologue reply (clip `20261202T203210032361Z-0035`,
+12:32 PT), and ACCEPT is re-tuned to that print: at each chunk length, just above
+the highest stranger chunk, so no stranger chunk passes. His answer on the call:
+"Yes".
+
+Why (Verified, reply clips of 2026-12-02 scored locally):
+- Scoring did not change with 548e60c or 1c28297: all 36 clips score the same
+  under the bcc3fd8 and 1c28297 labellers, to the third decimal.
+- Against the 07:22 enrol_voice print, none of his 36 held-out chunks (all clips
+  but the B58 one) reached ACCEPT: median 0.855, min 0.704. No call today
+  authenticated.
+- Against the B58 print, the 11:00 to 11:27 chunks scored median 0.958 (was
+  0.868), min 0.819 (was 0.704). LibriSpeech strangers scored up to 0.946 on
+  3 s windows (was 0.919), so the 12.4 table would have passed some of them.
+
+How it is installed (the builder's design):
+- `speak_speakers.read_clip` reads a ReplyClips pair back. `enrol_clips` joins
+  the clips' speech and runs `enrol` unchanged: the same 3 s windows,
+  leave-one-out check and refusals. The source is `reply_clips`, a third value
+  beside `enrol_voice` and `passive` that the store accepts.
+- `scripts/enrol_from_clips.py` runs on a workstation, never in the container.
+  It reads clips copied out with `docker cp` and writes a version 2 voiceprint
+  file through `VoiceprintStore.save`. It refuses an existing output file.
+- Install, in this order: deploy the code first, because an older image
+  refuses a `reply_clips` file at start. Copy the live file out and back in as
+  `voiceprint.json.0722-backup`. While no call is connected, `docker cp` the new
+  file over `SPEAK_VOICEPRINT_FILE` and recreate the container at once with
+  `docker compose up -d --force-recreate`. The store is read only at start, and
+  a running daemon would write its in-memory print over the file at its next
+  learn. Then check the start log line `voiceprint: enrolled ... (reply_clips,
+  109.0s of speech ...)`.
+
+B58 enrolment: 109 s of speech, 32 windows kept, 4 dropped; leave-one-out median
+0.947, min 0.827.
+
+Calibration (Verified, `scripts/calibrate_accept.py`): LibriSpeech dev-clean, 40
+speakers, the first 240 s of each through the 12.4 Opus round trip, cut into
+non-overlapping chunks, each scored against the B58 print. ACCEPT is the next
+thousandth above the highest score at each length:
+
+| Chunk | Chunks | Stranger p99 | Stranger max (speaker) | ACCEPT |
+|---|---|---|---|---|
+| 2 s | 4800 | 0.899 | 0.955 (3000) | 0.955 |
+| 3 s | 3200 | 0.908 | 0.956 (8297) | 0.957 |
+| 4 s | 2400 | 0.908 | 0.960 (777) | 0.961 |
+| 5 s | 1920 | 0.913 | 0.953 (8297) | 0.954 |
+| 6 s | 1600 | 0.915 | 0.942 (8297) | 0.943 |
+| 8 s | 1200 | 0.916 | 0.945 (8297) | 0.945 |
+| 10 s | 960 | 0.918 | 0.943 (8297) | 0.943 |
+| 15 s | 640 | 0.919 | 0.932 (8297) | 0.933 |
+
+(Max is shown rounded to the nearest thousandth; ACCEPT is strictly above the
+unrounded max.)
+
+His held-out clips under the B58 print and this table: 20 of 36 chunks (56%)
+clear ACCEPT. Replayed in order per call, three of today's four calls
+authenticate, each on its second reply (11:01, 11:04, 12:26). The fourth call
+had two replies: one too short (0.8 s), and one 6 s chunk at 0.825.
+
+Limits:
+- The table holds only at the measured lengths. A chunk between two points
+  gets the straight line between them, and a chunk over 15 s gets 0.933.
+- The strangers are read studio speech. Speaker 8297 sets most of the points.
+- The calibration and the enrolment ran on the CPU; the daemon scores on CUDA.
+  The margin above the stranger max is under 0.001 at some points (2 s: max
+  0.9549, ACCEPT 0.955), within CPU/GPU float differences.
+- The table is tied to this print. Passive refinement (12.6) moves the print,
+  and refinement now needs accept_for(3 s) = 0.957 against the anchor. A new
+  enrolment needs a new calibration run.
+- Rollback: restore `voiceprint.json.0722-backup` and revert the ACCEPT table.

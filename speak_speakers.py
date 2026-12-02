@@ -53,10 +53,15 @@ ENROL_EVENT = "voiceprint_enrolled"
 # calibration. ACCEPT is (seconds, cosine score), linear between the points, the first value
 # below the first point and the last beyond the last.
 #
-# ACCEPT: the score a chunk needs to be the owner's. Each point is the 99th percentile of the
-# impostor scores at that length (a false "Frank" at most ~1% per chunk): a false "Frank" lets
-# another voice instruct, a false "not Frank" costs a confirmation.
-ACCEPT = ((2.0, 0.925), (3.0, 0.934), (5.0, 0.937))
+# ACCEPT: the score a chunk needs to be the owner's. DECISION (Frank, 2026-12-02; 12.9): each
+# point is the next thousandth above the highest stranger chunk of that length against the
+# installed voiceprint (the B58 reply-clip enrolment, source reply_clips), so that no LibriSpeech
+# stranger chunk passes (scripts/calibrate_accept.py: 40 speakers, 240 s each through Opus,
+# non-overlapping chunks). Tied to that voiceprint: a new enrolment needs a new calibration.
+# Not monotonic: the measured maxima are not. (The first table, 2026-12-02 12.4, was the impostor
+# p99 per length against each speaker's own print: (2, 0.925), (3, 0.934), (5, 0.937).)
+ACCEPT = ((2.0, 0.955), (3.0, 0.957), (4.0, 0.961), (5.0, 0.954), (6.0, 0.943), (8.0, 0.945), (10.0, 0.943),
+          (15.0, 0.933))
 # REJECT: under this a chunk or sentence is clearly another voice ("not Frank"); between REJECT
 # and ACCEPT it is not shown to be his (UNSURE before the call is authenticated). Design 12.7:
 # Frank's own replies on Telegram scored down to 0.860 (2 s, a cold, early morning) while the 3 s
@@ -246,6 +251,8 @@ def label_transcript(audio: np.ndarray, segments: Sequence[Segment], words: str,
 
 SOURCE_ACTIVE = "enrol_voice"       # one capture of him talking alone (the enrol_voice op)
 SOURCE_PASSIVE = "passive"          # learned from his replies on normal calls (learn, bootstrap)
+SOURCE_CLIPS = "reply_clips"        # enrolled from saved reply clips (enrol_clips, scripts/enrol_from_clips.py; 12.9)
+SOURCES = (SOURCE_ACTIVE, SOURCE_PASSIVE, SOURCE_CLIPS)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -458,7 +465,7 @@ def _valid_file(data) -> bool:
     e = data["enrolled"]
     if e is not None:
         if (not isinstance(e, dict) or set(e) != set(ENROLLED_FIELDS) or not valid_embedding(e["embedding"])
-                or not valid_embedding(e["anchor"]) or e["source"] not in (SOURCE_ACTIVE, SOURCE_PASSIVE)
+                or not valid_embedding(e["anchor"]) or e["source"] not in SOURCES
                 or not isinstance(e["anchor_windows"], int) or isinstance(e["anchor_windows"], bool)
                 or e["anchor_windows"] < 1):
             return False
@@ -805,3 +812,43 @@ def store_size(directory: str, name: str) -> int:
     """Bytes of one clip's WAV and sidecar (either may be missing)."""
     return sum(os.path.getsize(p) for p in (os.path.join(directory, name + ext) for ext in (".wav", ".json"))
                if os.path.exists(p))
+
+
+# ------------------------------------------------------------------ enrolment from saved clips (12.9)
+
+def read_clip(wav_path: str) -> tuple[np.ndarray, list[Segment], dict]:
+    """One ReplyClips pair: (audio as float32 at RATE, its segments in seconds from the clip's
+    start, the sidecar). Raises ValueError on a WAV that is not RATE mono 16-bit, or a sidecar
+    whose rate is not RATE or with no segments."""
+    if not wav_path.endswith(".wav"):
+        raise ValueError(f"{wav_path!r} is not a reply clip's .wav")
+    with wave.open(wav_path, "rb") as w:
+        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (RATE, 1, 2):
+            raise ValueError(f"{wav_path}: {w.getframerate()} Hz, {w.getnchannels()} channel(s), "
+                             f"{8 * w.getsampwidth()}-bit; a reply clip is {RATE} Hz mono 16-bit")
+        audio = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32767.0
+    with open(wav_path[:-len(".wav")] + ".json", encoding="utf-8") as f:
+        sidecar = json.load(f)
+    if sidecar.get("rate") != RATE or not sidecar.get("segments") or not isinstance(sidecar.get("call"), str):
+        raise ValueError(f"{wav_path}: the sidecar's rate is {sidecar.get('rate')!r} (not {RATE}), it has no "
+                         f"segments, or no call")
+    segments = [Segment(float(s["start"]), float(s["end"]), str(s["text"])) for s in sidecar["segments"]]
+    return audio, segments, sidecar
+
+
+def enrol_clips(clips: Sequence[tuple[np.ndarray, Sequence[Segment], dict]],
+                embed: Callable[[np.ndarray], np.ndarray]) -> Enrolment:
+    """The owner's voiceprint from saved reply clips (read_clip), by enrol's rule exactly: the
+    clips' speech joined in the order given and enrolled as one capture (the same windows,
+    leave-one-out check and refusals). Source SOURCE_CLIPS; `calls` is the number of distinct
+    calls the clips came from. The caller picks clips of the owner alone: the check refuses a
+    second voice only above ENROL_MAX_DROPPED of the windows."""
+    if not clips:
+        raise ValueError("no clips given; nothing was stored")
+    audio, segments, offset = [], [], 0.0
+    for a, segs, _side in clips:
+        audio.append(a)
+        segments += [Segment(s.start + offset, s.end + offset, s.text) for s in segs]
+        offset += len(a) / RATE
+    e = enrol(np.concatenate(audio), segments, embed)
+    return dataclasses.replace(e, calls=len({side["call"] for _a, _s, side in clips}), source=SOURCE_CLIPS)

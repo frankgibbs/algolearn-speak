@@ -20,6 +20,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 
 import speak_engines as eng  # noqa: E402
 import speak_protocol as proto  # noqa: E402
@@ -63,14 +64,17 @@ def at_score(score: float) -> np.ndarray:
 
 class TestThresholds(unittest.TestCase):
     def test_the_calibrated_points_and_between(self):
-        self.assertEqual(spk.accept_for(1.0), 0.925)
-        self.assertAlmostEqual(spk.accept_for(2.5), 0.9295)
-        self.assertAlmostEqual(spk.accept_for(4.0), 0.9355)
-        self.assertEqual(spk.accept_for(30.0), 0.937)
+        self.assertEqual(spk.accept_for(1.0), 0.955)
+        self.assertAlmostEqual(spk.accept_for(2.5), 0.956)
+        self.assertAlmostEqual(spk.accept_for(4.5), 0.9575)
+        self.assertEqual(spk.accept_for(30.0), 0.933)
 
-    def test_thresholds_rise_with_length(self):
-        values = [t for _, t in spk.ACCEPT]
-        self.assertEqual(values, sorted(values))
+    def test_every_point_is_above_the_highest_stranger_chunk(self):
+        # scripts/calibrate_accept.py on 2026-12-02 against the B58 voiceprint (12.9).
+        highest = {2.0: 0.9549, 3.0: 0.956, 4.0: 0.960, 5.0: 0.953, 6.0: 0.942, 8.0: 0.9449, 10.0: 0.9429, 15.0: 0.932}
+        self.assertEqual([s for s, _ in spk.ACCEPT], sorted(highest))
+        for seconds, top in highest.items():
+            self.assertGreater(spk.accept_for(seconds), top)
 
 
 class TestChunks(unittest.TestCase):
@@ -98,7 +102,7 @@ class TestLabels(unittest.TestCase):
     def test_the_owner(self):
         labelled = self.label(marked((5, 1.0)), [seg(0, 5)])
         self.assertEqual((labelled.text, labelled.label), ("[speaker: Frank]\nwords", spk.OWNER))
-        self.assertEqual(labelled.checks, ({"kind": "chunk", "seconds": 5.0, "score": 1.0, "threshold": 0.937,
+        self.assertEqual(labelled.checks, ({"kind": "chunk", "seconds": 5.0, "score": 1.0, "threshold": 0.954,
                                             "reject": spk.REJECT, "passed": True},))
 
     def test_someone_else_is_transcribed_and_labelled(self):
@@ -521,10 +525,10 @@ class TestLearn(unittest.TestCase):
     def test_refinement_is_bounded_by_the_anchor(self):
         self.enrolled()
         for i in range(spk.POOL_MAX_WINDOWS // 10 + 5):
-            self.store.learn("b:1", True, lambda: voice(at_score(0.95).astype(np.float64), 10, i, 0.999))
+            self.store.learn("b:1", True, lambda: voice(at_score(0.97).astype(np.float64), 10, i, 0.999))
         self.assertEqual(self.store.info()["windows"], spk.POOL_MAX_WINDOWS)
         anchor_score = float(self.store.current()[0] @ OWNER_V)
-        self.assertGreater(anchor_score, 0.95)      # the print can drift toward a nearby voice, never past it
+        self.assertGreater(anchor_score, 0.96)      # the print can drift toward a nearby voice, never past it
 
     def test_enrol_voice_resets_the_pool(self):
         self.store.learn("b:1", False, lambda: voice(OWNER_V, 10, 1))
@@ -648,6 +652,98 @@ class TestReplyClips(unittest.TestCase):
             compose = f.read()
         self.assertIn("SPEAK_REPLY_CLIPS_DIR: /var/lib/speak/replies", compose)
         self.assertIn('SPEAK_REPLY_CLIPS_MAX_MB: "500"', compose)
+
+
+def by_level(audio: np.ndarray) -> np.ndarray:
+    """A fake embedding for audio that went through a 16-bit WAV: samples near 0.25 are the
+    owner's, near 0.5 someone else's (silence counts for neither)."""
+    owner, other = float(np.sum(np.abs(audio - 0.25) < 0.01)), float(np.sum(np.abs(audio - 0.5) < 0.01))
+    v = owner * OWNER_V + other * OTHER_V
+    return v / np.linalg.norm(v)
+
+
+class TestEnrolClips(unittest.TestCase):
+    """Enrolment from saved reply clips (12.9): ReplyClips' files read back and enrolled by enrol's rule."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="speak-enrol-clips-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.store = spk.ReplyClips.open(self.dir, spk.CLIP_MIN_MAX_BYTES, TZ)
+
+    def keep(self, call: str, *parts: tuple[float, float]) -> str:
+        """A clip of parts (seconds, level) with one segment over each non-silent part, after
+        1 s of silence (left out of the clip); its .wav path."""
+        audio = np.concatenate([np.zeros(RATE, np.float32)]
+                               + [np.full(int(s * RATE), level, np.float32) for s, level in parts])
+        segments, t = [], 1.0
+        for s, level in parts:
+            if level:
+                segments.append(seg(t, t + s))
+            t += s
+        kept = self.store.save(audio, segments, skip_seconds=0.5, call=call, label=spk.OWNER, authenticated=False,
+                               verified=False, checks=[], text="words")
+        return os.path.join(self.dir, kept["clip"] + ".wav")
+
+    def test_read_clip_gives_the_audio_and_segments_back(self):
+        path = self.keep("b:1", (4.0, 0.25), (2.0, 0.0), (3.0, 0.25))
+        audio, segments, side = spk.read_clip(path)
+        self.assertEqual(len(audio), 9 * RATE)
+        np.testing.assert_allclose(audio[:RATE], 0.25, atol=1e-4)
+        self.assertEqual([(s.start, s.end) for s in segments], [(0.0, 4.0), (6.0, 9.0)])
+        self.assertEqual(side["call"], "b:1")
+
+    def test_clips_are_enrolled_as_one_capture_of_their_speech(self):
+        clips = [spk.read_clip(self.keep("b:1", (12.0, 0.25), (5.0, 0.0), (3.0, 0.25))),
+                 spk.read_clip(self.keep("b:2", (15.0, 0.25)))]
+        e = spk.enrol_clips(clips, by_level)
+        self.assertEqual((e.speech_seconds, e.windows, e.calls, e.source), (30.0, 10, 2, spk.SOURCE_CLIPS))
+        np.testing.assert_allclose(e.embedding, OWNER_V, atol=1e-6)
+        self.assertEqual(e.self_scores["dropped"], 0)
+
+    def test_enrol_refusals_apply(self):
+        with self.assertRaisesRegex(ValueError, "not one consistent voice"):
+            spk.enrol_clips([spk.read_clip(self.keep("b:1", (15.0, 0.25))),
+                             spk.read_clip(self.keep("b:1", (15.0, 0.5)))], by_level)
+        with self.assertRaisesRegex(ValueError, "only 10.0s of speech"):
+            spk.enrol_clips([spk.read_clip(self.keep("b:1", (10.0, 0.25)))], by_level)
+        with self.assertRaisesRegex(ValueError, "no clips given"):
+            spk.enrol_clips([], by_level)
+
+    def test_a_file_that_is_not_a_reply_clip_is_refused(self):
+        path = os.path.join(self.dir, "stereo.wav")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(b"\0" * 4 * RATE)
+        with self.assertRaisesRegex(ValueError, "2 channel"):
+            spk.read_clip(path)
+        good = self.keep("b:1", (3.0, 0.25))
+        with open(good[:-4] + ".json") as f:
+            side = json.load(f)
+        with open(good[:-4] + ".json", "w") as f:
+            json.dump({**side, "segments": []}, f)
+        with self.assertRaisesRegex(ValueError, "no segments"):
+            spk.read_clip(good)
+        with open(good[:-4] + ".json", "w") as f:
+            json.dump({k: v for k, v in side.items() if k != "call"}, f)
+        with self.assertRaisesRegex(ValueError, "no call"):
+            spk.read_clip(good)
+        with self.assertRaisesRegex(ValueError, "not a reply clip"):
+            spk.read_clip(good[:-4] + ".json")
+
+    def test_the_script_writes_a_file_the_daemon_opens(self):
+        import enrol_from_clips as script
+        out = os.path.join(self.dir, "voiceprint.json")
+        stored = script.write_voiceprint([self.keep("b:1", (30.0, 0.25))], out, TZ, by_level)
+        self.assertEqual((stored["source"], stored["windows"], stored["anchor_windows"]), (spk.SOURCE_CLIPS, 10, 10))
+        store = spk.VoiceprintStore.open(out, TZ, eng.SPEAKER_MODEL, eng.SPEAKER_REVISION)
+        voiceprint, why = store.current()
+        np.testing.assert_allclose(voiceprint, OWNER_V, atol=1e-6)
+        self.assertIsNone(why)
+        self.assertEqual(store.info()["enrolled"]["source"], spk.SOURCE_CLIPS)
+        with self.assertRaisesRegex(FileExistsError, "not overwritten"):
+            script.write_voiceprint([self.keep("b:1", (30.0, 0.25))], out, TZ, by_level)
 
 
 class TestServiceLabels(FloorServiceCase):
