@@ -107,7 +107,8 @@ OP_MISSED_CALLS = "missed_calls"
 # and an older daemon answers it "unknown op". The labels themselves ride in the transcript text
 # of listen/converse/call, so a protocol-4 client passes them through unchanged.
 OP_ENROL_VOICE = "enrol_voice"
-ENROL_MAX_SECONDS = 75.0            # the enrolment capture: up to this long,
+ENROL_MAX_SECONDS = 45.0            # the enrolment capture: up to this long from his first word (about 40 s
+                                    # of speech, twice ENROL_MIN_SPEECH_SECONDS; design 12.7), then the chime,
 ENROL_SILENCE_SECONDS = 4.0         # ending after this much silence (a pause to think is not the end),
 ENROL_START_TIMEOUT_SECONDS = 30.0  # if he starts within this
 QUICK_OPS = frozenset({OP_PING, OP_STATUS, OP_DEBUG, OP_SET_DEBUG, OP_MISSED_CALLS}) | PERSONA_OPS

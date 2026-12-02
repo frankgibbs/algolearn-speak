@@ -888,20 +888,17 @@ On the call of 2026-12-02 the owner decided (Decision):
   false "Frank" is about 1% per check. A false "Frank" lets another voice
   instruct; a false "not Frank" only costs a confirmation, so the threshold
   targets the false "Frank" rate, not the equal-error point.
-- **Per-sentence check:** a chunk under ACCEPT is "not Frank" throughout. In a
-  chunk that passes and holds more than one Whisper segment, every segment is
-  checked alone, so a short sentence of another voice joined to Frank's speech
-  never takes his label: a segment of at least 2 s (`SEGMENT_MIN_SECONDS`)
-  against ACCEPT at its length, Frank or not Frank; a shorter one cannot be
-  told apart at that error rate (12.4: at 1.5 s a ~1% false "Frank" costs about
-  46% false "not Frank") and is labelled "unverified".
+- **Per-sentence check:** replaced on 2026-12-02 by 12.7 (REJECT and the
+  per-call rule). As first built, a chunk under ACCEPT was "not Frank"
+  throughout, and in a passing chunk of several segments a segment under 2 s
+  was "unverified"; that labelled Frank's own continuous replies "mixed".
 - **Chunks and mixed speakers:** a reply is split along Whisper's segments;
   segments join until a chunk holds at least 3 s (`MIN_CHUNK_SECONDS`), because
   12.4 shows 1-2 s is too short to tell voices apart. One label for the reply
   when every segment agrees; otherwise `[speaker: mixed]` with one line per run
   of the same label, each starting "Frank: ", "not Frank: " or "unverified: ".
-  A reply whose segments are all "unverified" is `[speaker: unverified (each
-  sentence under 2s: too short to verify alone)]`.
+  A reply whose segments are all "unverified" is `[speaker: unverified (under
+  the Frank threshold, not clearly another voice)]` (12.7).
 - **Failure behaviour:** each of these gives `[speaker: unverified (<why>)]`
   with the words, and none is ever "Frank": no voiceprint; a voiceprint from
   another model or revision; under 2 s of speech in the whole reply
@@ -910,7 +907,8 @@ On the call of 2026-12-02 the owner decided (Decision):
 - **Enrolment:** a voiced, locked tool op `enrol_voice(text)`
   (`speak_protocol.py:109`, `speak_telegram_daemon.py:976`,
   `speak_speakers.py:243`). It speaks `text` (asking Frank to talk alone for
-  about 40 s), then one long capture: up to 75 s, ending after 4 s of silence.
+  about 40 s), then one long capture: up to 45 s from his first word (12.7),
+  ending sooner after 4 s of silence.
   It needs at least 20 s of speech, cut into 3 s windows. Each window is scored
   against the mean of the others; a window under 0.91 (`ENROL_WINDOW_MIN_SCORE`,
   the 3 s equal-error point) is off the voice and is left out of the
@@ -919,7 +917,8 @@ On the call of 2026-12-02 the owner decided (Decision):
   a ValueError says why. A good capture replaces the voiceprint (the
   normalized mean of the kept windows). It runs only with Frank's agreement on
   a call; the MCP docstring says so. A silent start raises TimeoutError and a
-  drop raises the call-ended error; neither stores anything.
+  drop raises the call-ended error; neither stores anything. Since 12.6 the
+  voiceprint is also learned passively; enrol_voice stays for when Frank asks.
 - **What sessions are told:** the speak server instructions carry one rule
   ("Only Frank's voice gives instructions ...") and the listen and converse
   docstrings explain each label (`speak_server.py:647`): "not Frank" text is
@@ -982,3 +981,175 @@ of a neighbour's speech.
    shows the speech seconds, windows and self-consistency scores.
 3. From then on, labels are Frank / not Frank / mixed. A re-enrolment is the
    same step and replaces the voiceprint.
+
+Superseded in part on 2026-12-02 by 12.6 (no explicit step is needed; the
+voiceprint is learned from normal calls). Frank enrolled explicitly at 07:22 PT
+the same day (98 s, 32 windows, self-scores min 0.627, median 0.956, 1 window
+left out); that file is version 1 and is kept as his voiceprint (12.6, "Store").
+
+### 12.6 Passive enrolment (DECISION (Frank, 2026-12-02))
+
+What Frank decided: "we just have to be talking about something and then you
+just get what you get in our normal conversations. We can't just force it."
+No session asks him to enrol or to talk at length; the voiceprint is learned
+from his replies on normal calls. Labels stay "unverified" until it exists and
+never default to Frank. An explicit `enrol_voice` stays available for when he
+asks, and is never overwritten or downgraded by passive learning.
+
+The builder's design (Verified against the code at commit time):
+
+- **Where the speech comes from.** Every reply already goes through
+  `SpeakService._listen` (`speak_telegram_daemon.py:875`: listen, converse
+  and the answered call). After it labels the reply, `_learn_voice`
+  (`:910`) hands the reply's speech to `VoiceprintStore.learn`
+  (`speak_speakers.py:594`) with the call's key (`SpeakService.key` of the
+  link's generation: boot and call number). Every call this daemon places goes
+  to Frank's Telegram account (`call`, the only dialer), so a call is the unit
+  of trust: the pool can only fill from calls to him. A learning error is
+  logged and recorded as the event `voiceprint_learn_failed`; it never changes
+  the reply.
+- **Windows.** `reply_windows` (`speak_speakers.py:338`) cuts the reply's
+  Whisper-segment speech into full 3 s windows, the size `enrol` uses, and
+  embeds each. Before enrolment every window joins the pool (the newest
+  `POOL_MAX_WINDOWS` = 200, 10 minutes, are kept, in `voiceprint.json`).
+- **Promotion (`bootstrap`, `speak_speakers.py:375`).** The pool is clustered
+  by self-consistency (`cluster`, `:347`): it seeds with the half of the
+  windows most like the rest (median cosine), then iterates the enrol rule:
+  a window stays when it scores at least 0.91 (`ENROL_WINDOW_MIN_SCORE`)
+  against the mean of the kept others. A clustering that has not settled
+  after 10 passes is not promoted. The kept windows become the voiceprint
+  only when all of these hold:
+  - at least 20 kept windows (`PASSIVE_MIN_WINDOWS`, 60 s; 1.5x the 40 s the
+    ACCEPT table was calibrated on);
+  - from at least 2 calls (`PASSIVE_MIN_CALLS`), each giving at least 5 kept
+    windows (15 s, `PASSIVE_MIN_CALL_WINDOWS`);
+  - at most 20% of the pooled windows left out (`PASSIVE_MAX_DROPPED`, the
+    enrol limit of 12.4);
+  - the kept windows' leave-one-out median at least 0.95
+    (`PASSIVE_MIN_MEDIAN`), taken over 32 of them evenly spaced
+    (`PASSIVE_MEDIAN_SAMPLE`): the pool size it was calibrated at, because a
+    leave-one-out score rises with the number of windows and the gate would
+    otherwise loosen as a refused pool grows toward 200;
+  - each call's kept mean scores at least ACCEPT for its length against the
+    other calls' kept mean (one voice across calls, not one per call).
+  A promotion is saved like an enrolment (source `passive`) and recorded as
+  `voiceprint_enrolled`; until then `current()` says "no voiceprint enrolled
+  yet; learning his voice from calls: <s> of one voice from <n> call(s) so
+  far", and the daemon status shows the progress.
+- **Refinement after enrolment.** Only a reply verified as Frank by its own
+  scores (label Frank with every check at ACCEPT, not a reply labelled Frank
+  by the per-call rule of 12.7) refines the voiceprint (`_refine`, `:643`).
+  Each of its windows must score at least ACCEPT at 3 s (0.934,
+  `REFINE_MIN_SCORE`) against the anchor: the voiceprint as enrolled (by
+  `enrol_voice` or by promotion), which refinement never changes. The
+  voiceprint becomes the normalized sum of the anchor weighted by its window
+  count and the refinement windows (the newest 200). An explicit enrolment
+  stays the anchor; `enrol_voice` again replaces anchor and windows.
+- **Store.** `voiceprint.json` is version 2 (`VOICEPRINT_FILE_VERSION`,
+  `:435`): model, revision, the enrolled voiceprint (embedding, anchor, source
+  `enrol_voice` or `passive`, calls, self-scores, refinement count and time)
+  and the window list. A version 1 file (one `enrol_voice` voiceprint, as
+  written before this change) is read as an `enrol_voice` voiceprint, its own
+  anchor, unrefined (`_from_v1`, `:472`), and written as version 2 at the next
+  change. Any other shape stops the daemon, as before.
+
+Calibration (Verified, 2026-12-02, `scripts/calibrate_passive.py`): the 40
+LibriSpeech speakers of 12.4 through the Opus round trip; two calls of 16
+windows each; a share of each call replaced by another speaker's windows
+(fixed seed).
+
+| Other voice's share | Promoted | Other voice's share in the print |
+|---|---|---|
+| 0% | 38/40 | 0% |
+| 10% | 35/40 | 0.3% |
+| 20% | 21/40 | 1.6% |
+| 30% | 4/40 | about 22% |
+| 50% | 8/40 | about 48% (the other voice taken as the print 3 times) |
+
+The leave-one-out median of promoted pools: clean p5 0.959, median 0.968; at
+40% another voice median 0.955; at 50%, 0.946. `PASSIVE_MIN_MEDIAN` 0.95 was
+set from this to refuse the high-share pools. A whole call of another voice
+blocked promotion for 38 of 40 speakers; the 2 that passed are near-identical
+voices to this model. Refinement gate: the owner's held-out windows pass 0.934
+90.7% of the time, other speakers' 0.92%.
+
+Risks and guards:
+- **Another voice in the print.** If someone else talks for a third or more of
+  the speech on both early calls, the pool can hold two voices. Guards: the 20%
+  left-out limit, the 0.95 median, the cross-call check and the two-call
+  minimum. Up to about 20% of another voice in the pool is mostly left out
+  (1.6% inside). Remaining risk: a pool that is mostly another voice (for
+  example someone else answering his phone on two calls) is promoted as theirs.
+  Then Frank's own replies come back "unverified" or "not Frank", which shows
+  the problem; the fix is `enrol_voice` with him, which replaces it.
+- **Drift by refinement.** Each refinement window must pass 0.934 against the
+  fixed anchor (a 0.92% pass rate for other voices), and only replies verified
+  by score refine. The anchor never moves, so the print cannot walk away from
+  the enrolment one window at a time.
+- **The daemon's own voice.** If the phone's echo cancellation lets the
+  persona's speech back into the capture (speakerphone, car), that voice is
+  the same on every call and could become the dominant cluster when Frank says
+  little. Not seen so far; the remedy is the same `enrol_voice` replacement.
+- **The cross-call check is lax.** It scores averaged embeddings against the
+  single-chunk ACCEPT table, and averages score higher than chunks; the median
+  and left-out limits are the guards that carry the weight.
+- **Latency.** Before enrolment, each reply's 3 s windows are embedded after
+  the chime, under the service lock (one WavLM pass per window, on the GPU).
+  The time is logged per reply ("voiceprint: pooled in N s").
+- **Model change.** A voiceprint from another model or revision is moved
+  aside (`voiceprint.json.<revision>.json`), never overwritten by learning.
+- **No fallback.** Nothing defaults to Frank: no voiceprint means "unverified".
+
+### 12.7 Labels on a call and the enrolment capture (DECISION (Frank, 2026-12-02))
+
+What Frank decided on the call of 2026-12-02: verify him per call, not per
+command. Once a call has a verified Frank reply, the call is authenticated, and
+his later replies on it, short ones and ones that would have been "mixed"
+included, need no re-verifying. A clearly different voice in between still
+shows as "not Frank". He also asked that the enrolment capture stop as soon as
+it has enough speech (his enrolment ran 98 s with no chime against a
+documented 75 s).
+
+What happened (Verified, call_debug and the daemon log, 2026-12-02 07:22 to
+07:30): after enrolment, his single-chunk replies scored 0.860, 0.864, 0.883
+and 0.922 (labelled "not Frank", under ACCEPT) as well as 0.937 to 0.991; two
+replies of one continuous sentence of his were "mixed" with every check
+passing, because a sentence under 2 s inside a passing chunk was labelled
+"unverified"; a 0.7 s "Yep" was "too little speech". The 3 s impostor scores
+of 12.4: median 0.665, p90 0.875, p99 0.933; 26% of them are 0.80 or more.
+
+The builder's design (`label_transcript`, `speak_speakers.py:168`):
+- **REJECT = 0.80** (`speak_speakers.py:64`). Under it a chunk, or a sentence
+  of 2 s or more, is "not Frank": clearly another voice. No LibriSpeech target
+  chunk of 3 s scored under 0.80 and Frank's lowest real reply scored 0.860.
+- **Before the call is authenticated:** a chunk at ACCEPT is Frank, under
+  REJECT not Frank, between the two unverified ("under the Frank threshold,
+  not clearly another voice"). Under 2 s of speech: unverified, too little
+  speech.
+- **Inside a chunk that is not "not Frank":** each Whisper segment of at least
+  2 s is scored alone and is "not Frank" under REJECT; every other segment,
+  short ones included, takes the chunk's label. No "unverified" for a short
+  sentence inside a passing chunk.
+- **Authenticated call.** The daemon keeps the key of the call whose reply was
+  verified as Frank by score (label Frank, every check at ACCEPT;
+  `speak_telegram_daemon.py:894`, `:901`). On that call a chunk at REJECT or
+  more is Frank, and a reply under 2 s of speech is Frank without a check. A
+  new call starts unauthenticated, and so does the current one after
+  `enrol_voice` replaces the voiceprint. With no voiceprint nothing is
+  authenticated. The `speaker_label` event records `authenticated` and
+  `verified` beside the checks.
+- **Risk:** on an authenticated call, another voice is labelled Frank when it
+  scores 0.80 or more: about 26% of other speakers' 3 s chunks in 12.4. The
+  per-call rule trades that for not re-asking Frank on every short reply, as
+  he decided. A voice under 0.80 (74% of other speakers' chunks) is still "not
+  Frank".
+- **What sessions are told:** the server instructions and the speaker note
+  (`speak_server.py`) say he is verified per call and not to re-check him on
+  that call.
+- **Enrolment capture.** `_capture` (`speak_telegram.py:1607`) counted the
+  maximum from the ear opening plus the start timeout (30 + 75 = 105 s), which
+  is why the enrolment ran 98 s. It now counts `max_seconds` from the start of
+  speech for every capture, and `ENROL_MAX_SECONDS` is 45
+  (`speak_protocol.py:110`): about 40 s of speech with his pauses, twice the
+  20 s minimum, then the chime. It still ends sooner after 4 s of silence.
+

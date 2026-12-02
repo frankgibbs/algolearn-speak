@@ -647,6 +647,7 @@ class SpeakService:
         self.personas = personas
         self.missed = missed
         self.voiceprints = voiceprints
+        self._authenticated_call: str | None = None   # the call key with a verified Frank reply (12.7)
         self.lock = lock
         self.quiet_hours = settings["SPEAK_QUIET_HOURS"]
         self.quiet_window = settings["quiet_window"]
@@ -889,10 +890,45 @@ class SpeakService:
         self._after_capture(lambda: self.link.play(chime_pcm(), TTS_RATE))   # captured
         t0 = time.time()
         voiceprint, why = self.voiceprints.current()
-        labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprint, why)
-        log.info("listen: speaker %s in %.2fs (checks %s)", labelled.label, time.time() - t0, list(labelled.checks))
-        self.link.record_event(spk.LABEL_EVENT, label=labelled.label, checks=list(labelled.checks))
+        call = self.key(self.link.info()["generation"])
+        authenticated = voiceprint is not None and self._authenticated_call == call
+        labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprint, why, authenticated)
+        # Verified by score alone: Frank with every check at ACCEPT. It authenticates the call
+        # (owner decision 2026-12-02, design 12.7) and is the only reply that refines the voiceprint.
+        verified = (labelled.label == spk.OWNER and bool(labelled.checks)
+                    and all(c["passed"] for c in labelled.checks))
+        if verified and not authenticated:
+            self._authenticated_call = call
+            log.info("speaker: call %s authenticated by a verified Frank reply", call)
+        log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
+                 authenticated, list(labelled.checks))
+        self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
+                               verified=verified, checks=list(labelled.checks))
+        self._learn_voice(call, audio, segments, verified)
         return labelled.text
+
+    def _learn_voice(self, call: str, audio: np.ndarray, segments: list[spk.Segment], verified: bool) -> None:
+        """Passive enrolment (owner decision 2026-12-02, docs/DESIGN_REMOTE_DAEMON.md 12.6): every
+        reply on a call is offered to the voiceprint store, keyed by this call. Before enrolment
+        its windows join the pool (and may promote it); after, only a reply verified as Frank by
+        its own scores refines it. The words and their label are already decided: a failure here (the model, the write)
+        is logged and recorded as LEARN_FAILED_EVENT, the reply is not used, and the transcript is
+        returned as labelled."""
+        t0 = time.time()
+        try:
+            learned = self.voiceprints.learn(call, verified, lambda: spk.reply_windows(audio, segments, self.engines.embed))
+        except Exception as e:
+            log.exception("voiceprint: learning from this reply failed; the reply was not used")
+            self.link.record_event(spk.LEARN_FAILED_EVENT, call=call, error=f"{type(e).__name__}: {e}")
+            return
+        if learned is None:
+            return
+        log.info("voiceprint: %s in %.2fs: %s", learned["action"], time.time() - t0, learned)
+        self.link.record_event(spk.LEARN_EVENT, call=call, **learned)
+        if learned["action"] == "promoted":
+            self.link.record_event(spk.ENROL_EVENT, project=None, source=spk.SOURCE_PASSIVE,
+                                   speech_seconds=learned["speech_seconds"], windows=learned["windows"],
+                                   calls=learned["calls"], self_scores=learned["self_scores"])
 
     # -- tool ops (lock held)
 
@@ -1002,9 +1038,11 @@ class SpeakService:
         audio, segments, words = captured
         enrolment = spk.enrol(audio, segments, self.engines.embed)   # ValueError: nothing stored
         stored = self.voiceprints.save(enrolment)
+        self._authenticated_call = None   # a new voiceprint: the call is verified again against it (12.7)
         log.info("voiceprint enrolled by %r: %s", sess.speaker.project, stored)
-        self.link.record_event(spk.ENROL_EVENT, project=sess.speaker.project, speech_seconds=stored["speech_seconds"],
-                               windows=stored["windows"], self_scores=stored["self_scores"])
+        self.link.record_event(spk.ENROL_EVENT, project=sess.speaker.project, source=spk.SOURCE_ACTIVE,
+                               speech_seconds=stored["speech_seconds"], windows=stored["windows"],
+                               calls=stored["calls"], self_scores=stored["self_scores"])
         return {"voiceprint": stored, "text": words, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1)}
 
     def call(self, sess: Session, greeting: str, override_quiet_hours: bool, max_seconds: float,

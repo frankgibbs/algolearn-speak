@@ -965,5 +965,60 @@ class TestClient(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "[]")
 
 
+
+
+class TestCallAuthentication(HoldServiceCase):
+    """Owner decision 2026-12-02 (design 12.7): verify him per call, not per command. A verified
+    Frank reply authenticates its call; later replies on it are his unless clearly another voice."""
+
+    def near(self, score: float) -> np.ndarray:
+        other = np.zeros(spk.EMBEDDING_DIM, dtype=np.float32)
+        other[0], other[1] = 1.0, -1.0
+        other -= (other @ FAKE_VOICE) * FAKE_VOICE
+        other /= np.linalg.norm(other)
+        return (score * FAKE_VOICE + np.sqrt(1 - score ** 2) * other).astype(np.float32)
+
+    def hear(self, vector: np.ndarray, generation: int = 1) -> str:
+        self.engines.embed = lambda audio: vector
+        info = self.link.info
+        self.link.info = lambda: {**info(), "generation": generation}
+        try:
+            return self.svc.listen(self.sess, 30, 2.0, 10)["text"]
+        finally:
+            self.link.info = info
+
+    def labels(self):
+        return [(f["label"], f["authenticated"], f["verified"]) for e, f in self.link.events if e == spk.LABEL_EVENT]
+
+    def test_a_verified_reply_authenticates_the_call(self):
+        self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: unverified (under the Frank threshold"))
+        self.assertTrue(self.hear(FAKE_VOICE).startswith("[speaker: Frank]"))
+        self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: Frank]"))
+        self.assertTrue(self.hear(self.near(0.5)).startswith("[speaker: not Frank]"))
+        self.assertTrue(self.hear(self.near(0.86), generation=2).startswith("[speaker: unverified"))
+        self.assertEqual(self.labels(), [("unverified (under the Frank threshold, not clearly another voice)", False, False),
+                                         (spk.OWNER, False, True), (spk.OWNER, True, False),
+                                         (spk.OTHER, True, False),
+                                         ("unverified (under the Frank threshold, not clearly another voice)", False, False)])
+
+    def test_a_new_voiceprint_ends_the_calls_authentication(self):
+        self.hear(FAKE_VOICE)
+        self.svc._authenticated_call = self.svc.key(1)
+        self.svc.voiceprints.save(spk.Enrolment(FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0}))
+        with mock.patch.object(spk, "enrol", lambda audio, segments, embed: spk.Enrolment(
+                FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0})):
+            self.svc.enrol_voice(self.sess, "Talk to me for a bit.", NEVER_LEFT)
+        self.assertIsNone(self.svc._authenticated_call)
+        self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: unverified"))
+
+    def test_a_learning_error_leaves_the_reply_as_labelled(self):
+        def broken(call, verified, windows):
+            raise OSError("disk full")
+        self.svc.voiceprints.learn = broken
+        with self.assertLogs("speak", "ERROR"):
+            self.assertTrue(self.hear(FAKE_VOICE).startswith("[speaker: Frank]"))
+        self.assertIn(spk.LEARN_FAILED_EVENT, [e for e, _ in self.link.events])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1565,7 +1565,7 @@ class TelegramLink:
     def record(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float,
                cue: np.ndarray | None, cue_rate: int):
         """Play the ear-open `cue`, then capture the owner until `silence_seconds` of quiet
-        after speech (Silero VAD). Returns 16 kHz float32,
+        after speech (Silero VAD), or `max_seconds` after his speech started. Returns 16 kHz float32,
         or TIMEOUT if nobody spoke within `start_timeout_seconds`. Raises CallEnded."""
         if cue is not None and len(cue):
             self.play(cue, cue_rate)
@@ -1595,11 +1595,14 @@ class TelegramLink:
                 blocks.append(block)
                 if event and "start" in event and not speaking:
                     speaking = True
+                    t_speech = time.monotonic()
                     blocks = blocks[-int(PRE_ROLL_SECONDS * VAD_RATE / VAD_BLOCK):]
                 if event and "end" in event and speaking:
                     return np.concatenate(blocks)
             elapsed = time.monotonic() - t_open
             if not speaking and elapsed > start_timeout_seconds:
                 return TIMEOUT
-            if elapsed > start_timeout_seconds + max_seconds:
-                return np.concatenate(blocks) if blocks else np.zeros(0, dtype=np.float32)
+            # max_seconds counts from the start of speech (owner decision 2026-12-02, design 12.7:
+            # it counted from the ear opening plus the start timeout, so an enrolment ran to 98 s).
+            if speaking and time.monotonic() - t_speech > max_seconds:
+                return np.concatenate(blocks)

@@ -711,6 +711,22 @@ class TestRecord(LinkCase):
         self.assertGreater(len(audio) / tg.VAD_RATE, 0.9)   # the speech (plus pre-roll and tail)
         self.assertLess(len(audio) / tg.VAD_RATE, 2.0)
 
+    def test_max_seconds_counts_from_the_start_of_speech(self):
+        # Design 12.7: the cap counted from the ear opening plus the start timeout (an enrolment
+        # ran 98 s against a 75 s cap). Speech from the start, a 4 s start timeout, a 0.4 s cap:
+        # the capture ends about 0.4 s into the speech, not 4.4 s after the ear opened.
+        self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        result = {}
+        t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(0.4, 0.3, 4, None, 24000)))
+        t.start()
+        self.wait_until(lambda: self.link._listening)
+        feeder = threading.Thread(target=lambda: self.push_incoming(speech_frames(3.0), pace=0.01))
+        feeder.start()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertLess(len(result["audio"]) / tg.VAD_RATE, 1.5)
+        feeder.join(5)
+
     def test_nobody_speaks(self):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
         self.assertIs(self.link.record(10, 0.3, 0.3, None, 24000), tg.TIMEOUT)
