@@ -30,6 +30,8 @@ from typing import Any
 
 import numpy as np
 
+from speak_speakers import EMBEDDING_DIM
+
 log = logging.getLogger("speak.engines")
 
 TTS_RATE = 24_000              # Kokoro output rate
@@ -37,6 +39,12 @@ STT_RATE = 16_000              # Whisper input rate
 SENTENCE_SPLIT = r"(?<=[.!?])\s+"
 WHISPER_COMPUTE_TYPE = "float32"
 WHISPER_DEVICE = "cuda"        # also reported by the daemon's GET /health (port 9000)
+# The speaker-embedding model of the speaker labels (owner decision 2026-12-02,
+# docs/DESIGN_REMOTE_DAEMON.md section 12): WavLM base plus fine-tuned for speaker
+# verification, an x-vector head with a 512-d embedding, fp32 on the GPU. Pinned to a
+# revision because speak_speakers.ACCEPT and ENROL_WINDOW_MIN_SCORE were calibrated on it (scripts/calibrate_speaker.py).
+SPEAKER_MODEL = "microsoft/wavlm-base-plus-sv"
+SPEAKER_REVISION = "feb593a6c23c1cc3d9510425c29b0a14d2b07b1e"
 BLEND_CACHE_SIZE = 64          # voice blends kept (docs/DESIGN_PERSONAS.md 4.5)
 # The English voices of hexgrad/Kokoro-82M (ids starting af_, am_, bf_, bm_; owner decision 14),
 # the full set the daemon must load (owner decision 2026-10-22): load_voices fetches exactly
@@ -78,6 +86,40 @@ def blend_key(blend: Iterable[tuple[str, float]]) -> tuple[tuple[str, float], ..
     return tuple(sorted(blend))
 
 
+class SpeakerEmbedder:
+    """SPEAKER_MODEL at SPEAKER_REVISION: 16 kHz mono float32 -> a unit-norm 512-d float32
+    embedding (the model's x-vector). fp32 only; `device` "cuda" in the daemon, "cpu" in the
+    calibration script. No fallback device: a missing GPU fails the load."""
+
+    def __init__(self, device: str) -> None:
+        import torch
+        from transformers import Wav2Vec2FeatureExtractor, WavLMForXVector
+
+        self.device = device
+        self._torch = torch
+        self._extractor = Wav2Vec2FeatureExtractor.from_pretrained(SPEAKER_MODEL, revision=SPEAKER_REVISION)
+        if self._extractor.sampling_rate != STT_RATE:
+            raise RuntimeError(f"{SPEAKER_MODEL} expects {self._extractor.sampling_rate} Hz, the capture is {STT_RATE}")
+        self._model = WavLMForXVector.from_pretrained(SPEAKER_MODEL, revision=SPEAKER_REVISION,
+                                                      torch_dtype=torch.float32).to(device).eval()
+        dtypes = {p.dtype for p in self._model.parameters()}
+        if dtypes != {torch.float32}:
+            raise RuntimeError(f"{SPEAKER_MODEL} loaded with parameter dtypes {dtypes}; fp32 is required")
+        self._lock = threading.Lock()
+
+    def embed(self, audio: np.ndarray) -> np.ndarray:
+        if audio.ndim != 1 or len(audio) < STT_RATE // 10:
+            raise ValueError(f"speaker embedding needs mono audio of at least 0.1s, got shape {audio.shape}")
+        inputs = self._extractor(audio.astype(np.float32), sampling_rate=STT_RATE, return_tensors="pt")
+        with self._lock, self._torch.inference_mode():
+            vector = self._model(input_values=inputs["input_values"].to(self.device)).embeddings[0]
+            vector = self._torch.nn.functional.normalize(vector, dim=-1)
+        out = vector.detach().cpu().numpy().astype(np.float32)
+        if out.shape != (EMBEDDING_DIM,):
+            raise RuntimeError(f"{SPEAKER_MODEL} returned an embedding of shape {out.shape}, not ({EMBEDDING_DIM},)")
+        return out
+
+
 class Engines:
     """Loaded once, synchronously, at daemon start (before Telegram connects and before
     the port is bound), so a reachable daemon always has its models.
@@ -94,6 +136,7 @@ class Engines:
         self._blends_lock = threading.Lock()
         self._kokoro = None
         self._whisper = None
+        self._speaker: SpeakerEmbedder | None = None
 
     @property
     def voices(self) -> list[str]:
@@ -128,9 +171,11 @@ class Engines:
         # Warm both so the first speak/listen does not pay CUDA kernel selection.
         self.synthesize("Ready.", Voice(self.voice_pack(((default_voice, 1.0),)), default_speed))
         self.transcribe(np.zeros(STT_RATE, dtype=np.float32))
-        log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s on %s)",
+        self._speaker = SpeakerEmbedder("cuda")
+        self.embed(np.zeros(STT_RATE, dtype=np.float32))
+        log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s, speaker=%s, on %s)",
                  time.time() - t0, self.kokoro_model, len(self.packs), default_voice, self.whisper_model,
-                 WHISPER_COMPUTE_TYPE, torch.cuda.get_device_name(0))
+                 WHISPER_COMPUTE_TYPE, SPEAKER_MODEL, torch.cuda.get_device_name(0))
 
     def load_voices(self, default_voice: str) -> None:
         """Fetch the ENGLISH_VOICES packs of the Kokoro repo (snapshot_download into the HF
@@ -223,6 +268,17 @@ class Engines:
         return np.concatenate(pieces)
 
     def transcribe(self, audio: np.ndarray) -> str:
-        """16 kHz mono float32 -> text. Used by listen and by the daemon's POST / (port 9000)."""
+        """16 kHz mono float32 -> text. Used by the hold check and by the daemon's POST / (port 9000)."""
+        return "".join(text for _start, _end, text in self.transcribe_timed(audio)).strip()
+
+    def transcribe_timed(self, audio: np.ndarray) -> list[tuple[float, float, str]]:
+        """16 kHz mono float32 -> Whisper's segments as (start, end, text), seconds from the
+        start of `audio`. listen labels the speaker per segment group (speak_speakers)."""
         segments, _info = self._whisper.transcribe(audio, language=self.language, beam_size=1, vad_filter=False)
-        return "".join(segment.text for segment in segments).strip()
+        return [(float(s.start), float(s.end), s.text) for s in segments]
+
+    def embed(self, audio: np.ndarray) -> np.ndarray:
+        """16 kHz mono float32 -> the unit-norm speaker embedding (SpeakerEmbedder)."""
+        if self._speaker is None:
+            raise RuntimeError("the speaker model is not loaded")
+        return self._speaker.embed(audio)

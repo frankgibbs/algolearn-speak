@@ -101,10 +101,19 @@ PERSONA_OPS = frozenset({OP_PERSONA, OP_PERSONA_NEW, OP_PERSONA_SET, OP_PERSONA_
 # "project", "persona", "time", "first_time", "outcome", "missed"}]}. Read-only and versionless like
 # status. No version bump: an older client never sends it, and an older daemon answers it "unknown op".
 OP_MISSED_CALLS = "missed_calls"
+# The owner's voiceprint for the speaker labels (owner decision 2026-12-02,
+# docs/DESIGN_REMOTE_DAEMON.md section 12): request {"text"} (spoken first, as converse), reply
+# {"voiceprint": {...}, "text", "held_seconds"}. No version bump: an older client never sends it,
+# and an older daemon answers it "unknown op". The labels themselves ride in the transcript text
+# of listen/converse/call, so a protocol-4 client passes them through unchanged.
+OP_ENROL_VOICE = "enrol_voice"
+ENROL_MAX_SECONDS = 75.0            # the enrolment capture: up to this long,
+ENROL_SILENCE_SECONDS = 4.0         # ending after this much silence (a pause to think is not the end),
+ENROL_START_TIMEOUT_SECONDS = 30.0  # if he starts within this
 QUICK_OPS = frozenset({OP_PING, OP_STATUS, OP_DEBUG, OP_SET_DEBUG, OP_MISSED_CALLS}) | PERSONA_OPS
 VERSIONLESS_OPS = frozenset({OP_STATUS, OP_DEBUG, OP_SET_DEBUG, OP_MISSED_CALLS})   # served to a client of any protocol
-LOCKED_OPS = frozenset({OP_SPEAK, OP_LISTEN, OP_CONVERSE, OP_CALL, OP_HANG_UP})
-VOICED_OPS = frozenset({OP_SPEAK, OP_CONVERSE, OP_CALL})   # refused before the lock on a stale persona_seen
+LOCKED_OPS = frozenset({OP_SPEAK, OP_LISTEN, OP_CONVERSE, OP_CALL, OP_HANG_UP, OP_ENROL_VOICE})
+VOICED_OPS = frozenset({OP_SPEAK, OP_CONVERSE, OP_CALL, OP_ENROL_VOICE})   # refused before the lock on a stale persona_seen
 PHASE_STARTED = "started"
 
 # error kinds: the client re-raises timeout as TimeoutError (no speech), value as

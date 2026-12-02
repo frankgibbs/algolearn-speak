@@ -25,7 +25,7 @@ import speak_protocol as proto  # noqa: E402
 import speak_server as client  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
-from test_hold import SETTINGS, FakeEngines, temp_missed, temp_personas  # noqa: E402
+from test_hold import HEARD, SETTINGS, FakeEngines, temp_missed, temp_personas, temp_voiceprints  # noqa: E402
 
 ID_A = {proto.FIELD_SESSION_ID: "session-a", proto.FIELD_PROJECT: "algolearn-speak"}
 ID_B = {proto.FIELD_SESSION_ID: "session-b", proto.FIELD_PROJECT: "algolearn-hedge"}
@@ -112,7 +112,7 @@ class HoldingLink:
 class DaemonCase(unittest.TestCase):
     def setUp(self):
         self.link = HoldingLink()
-        self.daemon = d.SpeakDaemon(self.link, FakeEngines([]), temp_personas(), temp_missed(), SETTINGS, d.DebugControl(), port=0, http_port=0)
+        self.daemon = d.SpeakDaemon(self.link, FakeEngines([]), temp_personas(), temp_missed(), temp_voiceprints(), SETTINGS, d.DebugControl(), port=0, http_port=0)
         self.daemon.start()
         self.addCleanup(self.daemon.stop)
         self.addr = ("127.0.0.1", self.daemon._server.server_address[1])
@@ -367,7 +367,7 @@ class TurnLink:
 
     def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
         self.log.append("record")
-        return tg.TIMEOUT if self.silent else np.zeros(16000, dtype=np.float32)
+        return tg.TIMEOUT if self.silent else np.zeros(3 * 16000, dtype=np.float32)
 
     def hang_up(self) -> str:
         self._state = tg.NONE
@@ -380,7 +380,7 @@ class TestSessionSwitchOverTheWire(unittest.TestCase):
     def setUp(self):
         self.link = TurnLink()
         self.engines = FakeEngines([])
-        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), SETTINGS, d.DebugControl(), port=0, http_port=0)
+        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), temp_voiceprints(), SETTINGS, d.DebugControl(), port=0, http_port=0)
         short_floor(self.daemon, self.link, 0.2)   # B's ops wait out A's floor (docs/DESIGN_FLOOR.md)
         self.daemon.start()
         self.addCleanup(self.daemon.stop)
@@ -403,17 +403,17 @@ class TestSessionSwitchOverTheWire(unittest.TestCase):
         self.assertTrue(self.as_session(a, client._call_sync, "Hi Frank, it's Angie.", True, 120, 2.0, 45)
                         .startswith(proto.ANSWERED))
         self.assertEqual(self.as_session(a, client._converse_sync, "One.", 120, 2.0, 45),
-                         "hi Angie" + proto.AUDIO_NOTE)   # the greeting introduced it: no switch
+                         HEARD + proto.AUDIO_NOTE)   # the greeting introduced it: no switch
         self.assertEqual(self.engines.log.count(("synthesize", "Angie, algolearn hedge")), 0)
         got = self.as_session(b, client._converse_sync, "Two.", 120, 2.0, 45)
         self.assertEqual(got, '[took over the call from "algolearn-speak"; the owner heard the switch cue and '
-                              "your persona's name and this project's name first]\nhi Angie" + proto.AUDIO_NOTE)
+                              "your persona's name and this project's name first]\n" + HEARD + proto.AUDIO_NOTE)
         self.assertIn(("synthesize", "Angie, algolearn hedge"), self.engines.log)
         self.assertEqual(self.as_session(b, client._converse_sync, "Three.", 120, 2.0, 45),
-                         "hi Angie" + proto.AUDIO_NOTE)   # b's turn again: no switch
+                         HEARD + proto.AUDIO_NOTE)   # b's turn again: no switch
         got = self.as_session(a, client._listen_sync, 120, 2.0, 45)
         self.assertEqual(got, '[took over the call from "algolearn-hedge"; the owner heard the switch cue and '
-                              "your persona's name and this project's name first]\nhi Angie")
+                              "your persona's name and this project's name first]\n" + HEARD)
         (first, second) = [e for e in self.link.events.recent(50) if e["event"] == d.SESSION_SWITCH_EVENT]
         self.assertEqual((first["from_project"], first["to_project"], first["tool"], first["spoken"]),
                          ("algolearn-speak", "algolearn-hedge", "converse", "Angie, algolearn hedge"))
@@ -433,7 +433,7 @@ class TestSessionSwitchOverTheWire(unittest.TestCase):
         self.assertEqual([e for e in self.link.events.recent(100) if e["event"] == d.CALL_REFUSED_EVENT], [])
         self.assertEqual(self.link.log.count("greeting"), 1)   # dialed once, by a
         self.assertEqual(self.as_session(a, client._converse_sync, "One.", 120, 2.0, 45),
-                         "hi Angie" + proto.AUDIO_NOTE)   # the turn is still a's: no switch
+                         HEARD + proto.AUDIO_NOTE)   # the turn is still a's: no switch
 
     def test_a_failure_after_the_announcement_still_says_who_took_over(self):
         a, b = self.session(ID_A), self.session(ID_B)
@@ -457,7 +457,7 @@ class TestPersonasOverTheWire(unittest.TestCase):
     def setUp(self):
         self.link = TurnLink()
         self.engines = FakeEngines([])
-        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), SETTINGS, d.DebugControl(), port=0,
+        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), temp_voiceprints(), SETTINGS, d.DebugControl(), port=0,
                                     http_port=0)
         self.daemon.start()
         self.addCleanup(self.daemon.stop)
@@ -537,8 +537,8 @@ class TestPersonasOverTheWire(unittest.TestCase):
         as_session(b, client._set_persona_sync, "Nova", None, None, None, None)
         self.assertEqual(as_session(a, client._listen_sync, 120, 2.0, 45),
                          "[persona: you are Nova, the house persona; voice af_heart 1; speed 1; pulse colour FFB000; personality: (none yet)]\n"
-                         "hi Angie")
-        self.assertEqual(as_session(a, client._listen_sync, 120, 2.0, 45), "hi Angie")   # seen now: no line
+                         + HEARD)
+        self.assertEqual(as_session(a, client._listen_sync, 120, 2.0, 45), HEARD)   # seen now: no line
         as_session(b, client._add_to_personality_sync, "Dry humor.")
         self.assertEqual(as_session(a, client._hang_up_sync),
                          "[persona: you are Nova, the house persona; voice af_heart 1; speed 1; pulse colour FFB000; personality: Dry humor.]\n"
@@ -548,7 +548,7 @@ class TestPersonasOverTheWire(unittest.TestCase):
         a = dict(ID_A)
         self.connect(a)
         seen = a["_seen"]
-        self.assertEqual(as_session(a, client._converse_sync, "One.", 120, 2.0, 45), "hi Angie" + proto.AUDIO_NOTE)
+        self.assertEqual(as_session(a, client._converse_sync, "One.", 120, 2.0, 45), HEARD + proto.AUDIO_NOTE)
         self.assertEqual(a["_seen"], seen)
 
     def test_a_voice_or_speed_change_refuses_nobody_and_is_not_pushed(self):
@@ -559,7 +559,7 @@ class TestPersonasOverTheWire(unittest.TestCase):
         seen = a["_seen"]
         as_session(b, client._persona_sync)
         as_session(b, client._set_persona_sync, None, {"bf_emma": 1}, 1.2, None, None)
-        self.assertEqual(as_session(a, client._converse_sync, "One.", 120, 2.0, 45), "hi Angie" + proto.AUDIO_NOTE)
+        self.assertEqual(as_session(a, client._converse_sync, "One.", 120, 2.0, 45), HEARD + proto.AUDIO_NOTE)
         self.assertEqual(as_session(a, client._call_sync, "Hi Frank, it's Angie again.", True, 120, 2.0, 45),
                          proto.ALREADY_CONNECTED)
         # The sign-off last: with nobody queued it ends the call (owner decision 2026-10-28).

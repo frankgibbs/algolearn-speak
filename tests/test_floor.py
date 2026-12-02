@@ -29,7 +29,7 @@ import speak_server as client  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
 from test_daemon_wire import ID_A, ID_B, TurnLink, as_session, seen_key, short_floor  # noqa: E402
-from test_hold import NEVER_LEFT, SETTINGS, FakeEngines, HoldServiceCase, ScriptedLink, locked_service, temp_missed, temp_personas  # noqa: E402
+from test_hold import NEVER_LEFT, SETTINGS, FakeEngines, HoldServiceCase, ScriptedLink, locked_service, temp_missed, temp_personas, temp_voiceprints, HEARD  # noqa: E402
 
 A = d.Speaker("session-a", "algolearn-speak")
 B = d.Speaker("session-b", "algolearn-hedge")
@@ -685,7 +685,7 @@ class WireCase(unittest.TestCase):
     def setUp(self):
         self.link = GateLink()
         self.engines = FakeEngines([])
-        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), SETTINGS, d.DebugControl(), port=0,
+        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), temp_voiceprints(), SETTINGS, d.DebugControl(), port=0,
                                     http_port=0)
         short_floor(self.daemon, self.link, self.IDLE)
         self.daemon.start()
@@ -759,7 +759,7 @@ class TestFloorOverTheWire(WireCase):
         b["thread"].join(10)
         self.assertEqual(self.order, ["A1", "A2", "B"])
         self.assertEqual(b["result"], '[took over the call from "algolearn-speak"; the owner heard the switch cue '
-                                      "and your persona's name and this project's name first]\nhi Angie" + proto.AUDIO_NOTE)
+                                      "and your persona's name and this project's name first]\n" + HEARD + proto.AUDIO_NOTE)
         self.assertEqual([(e["event"], e["project"], e.get("reason")) for e in self.floor_events()],
                          [(d.FLOOR_TAKE_EVENT, "algolearn-speak", None),
                           (d.FLOOR_RELEASE_EVENT, "algolearn-speak", "speak"),
@@ -920,7 +920,7 @@ class TestSignOffHangUpOverTheWire(WireCase):
                          "spoke for 0.5s" + proto.AUDIO_NOTE)   # no call-ended line
         b["thread"].join(10)
         self.assertEqual(b["result"], '[took over the call from "algolearn-speak"; the owner heard the switch cue '
-                                      "and your persona's name and this project's name first]\nhi Angie"
+                                      "and your persona's name and this project's name first]\n" + HEARD
                                       + proto.AUDIO_NOTE)
         self.assertEqual(self.link.state(), tg.CONNECTED)
         self.assertEqual(self.signoffs(), [])

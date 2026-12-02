@@ -24,7 +24,7 @@ import speak_server as client  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
 import speak_tone  # noqa: E402
-from test_hold import NEVER_LEFT, SETTINGS, HoldServiceCase, ScriptedLink, ServiceLock, locked_service  # noqa: E402
+from test_hold import HEARD, NEVER_LEFT, SETTINGS, HoldServiceCase, ScriptedLink, ServiceLock, locked_service  # noqa: E402
 
 A = d.Speaker("session-a", "algolearn-speak")
 B = d.Speaker("session-b", "algolearn-hedge")
@@ -136,7 +136,7 @@ class TestSwitch(SwitchCase):
     def test_listen_alone_is_announced_before_the_ear_opens(self):
         self.placed_by(A)
         s = self.req_sess(B)
-        self.assertEqual(self.svc.listen(s, 120, 2.0, 45), {"text": "hi Angie"})
+        self.assertEqual(self.svc.listen(s, 120, 2.0, 45), {"text": HEARD})
         self.assertEqual(s.switched_from, "algolearn-speak")
         kinds = [e[0] for e in self.log]
         self.assertLess(kinds.index("cue"), kinds.index("record"))

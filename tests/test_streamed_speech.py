@@ -16,7 +16,7 @@ import numpy as np
 import speak_engines as eng
 import speak_telegram as tg
 import speak_telegram_daemon as d
-from test_hold import locked_service
+from test_hold import FAKE_VOICE, HEARD, locked_service
 
 RATE = eng.TTS_RATE
 
@@ -57,13 +57,20 @@ class FakeEngines:
         self.log.append(("transcribe",))
         return "hi Angie"
 
+    def transcribe_timed(self, audio: np.ndarray) -> list[tuple[float, float, str]]:
+        self.log.append(("transcribe",))
+        return [(0.0, len(audio) / eng.STT_RATE, "hi Angie")]
+
+    def embed(self, audio: np.ndarray) -> np.ndarray:
+        return FAKE_VOICE
+
 
 class FakeLink:
     def __init__(self, log: list) -> None:
         self.log = log
         self._state = tg.CONNECTED
         self.drop_during_stream = False
-        self.record_result = np.zeros(eng.STT_RATE, dtype=np.float32)
+        self.record_result = np.zeros(3 * eng.STT_RATE, dtype=np.float32)
         self.drop_after_record = False
         self.fail_play = False
 
@@ -145,7 +152,7 @@ class ServiceCase(unittest.TestCase):
 
     def test_converse_listens_and_transcribes_only_after_the_whole_speech(self):
         result = self.svc.converse(self.sess, "One. Two.", 120, 2.0, 45, NEVER_LEFT)
-        self.assertEqual(result, {"text": "hi Angie", "held_seconds": 0.0})
+        self.assertEqual(result, {"text": HEARD, "held_seconds": 0.0})
         names = self.names()
         self.assertLess(names.index("stream_done"), names.index("record"))
         self.assertLess(names.index("record"), names.index("transcribe"))
@@ -255,7 +262,7 @@ class ListenCues(ServiceCase):
 
     def test_listen_plays_the_ear_open_cue_then_transcribes_then_chimes(self):
         result = self.svc.listen(self.sess, 120, 2.0, 45)
-        self.assertEqual(result, {"text": "hi Angie"})
+        self.assertEqual(result, {"text": HEARD})
         self.assertEqual(self.log, [("record", EAR_OPEN), ("transcribe",), ("play", CHIME)])
 
     def test_converse_chimes_only_after_whisper(self):
@@ -267,13 +274,13 @@ class ListenCues(ServiceCase):
     def test_call_listen_chimes_only_after_whisper(self):
         self.link._state = tg.NONE
         result = self.svc.call(self.sess, "Hi Frank, it's Angie. Calling about the build.", True, 120, 2.0, 45)
-        self.assertEqual(result, {"outcome": tg.ANSWERED, "text": "hi Angie"})
+        self.assertEqual(result, {"outcome": tg.ANSWERED, "text": HEARD})
         self.assertEqual(self.log[-3:], [("record", EAR_OPEN), ("transcribe",), ("play", CHIME)])
         self.assertNotIn("stream_begin", self.names())
 
     def test_a_drop_right_after_the_capture_still_reports_the_words(self):
         self.link.drop_after_record = True
-        with self.assertRaisesRegex(d.CallEndedError, "transcript before the drop: 'hi Angie'"):
+        with self.assertRaisesRegex(d.CallEndedError, "transcript before the drop: '\\[speaker: Frank\\]\\\\nhi Angie'"):
             self.svc.listen(self.sess, 120, 2.0, 45)
         self.assertEqual(self.log, [("record", EAR_OPEN), ("transcribe",), ("play", CHIME)])
 

@@ -34,6 +34,7 @@ import speak_engines as eng  # noqa: E402
 import speak_personas as sp  # noqa: E402
 import speak_protocol as proto  # noqa: E402
 import speak_server as client  # noqa: E402
+import speak_speakers as spk  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
 from test_speak_telegram import CALLER, LinkCase, events_named, sine, speech_frames  # noqa: E402
@@ -370,6 +371,24 @@ def temp_missed() -> d.MissedCalls:
     return store
 
 
+# The fakes' speaker embedding, and the voiceprint temp_voiceprints enrols from it: every capture
+# a FakeEngines hears is the owner's voice, so a listen returns HEARD.
+FAKE_VOICE = np.full(spk.EMBEDDING_DIM, 1 / np.sqrt(spk.EMBEDDING_DIM), dtype=np.float32)
+HEARD = "[speaker: Frank]\nhi Angie"
+
+
+def temp_voiceprints(enrolled: bool = True) -> spk.VoiceprintStore:
+    """A voiceprint store in a fresh temporary directory (removed with the store), enrolled with
+    FAKE_VOICE under the daemon's model, or not enrolled."""
+    tmp = tempfile.mkdtemp(prefix="speak-voiceprint-")
+    store = spk.VoiceprintStore.open(os.path.join(tmp, "voiceprint.json"), zoneinfo.ZoneInfo("America/Los_Angeles"),
+                                     eng.SPEAKER_MODEL, eng.SPEAKER_REVISION)
+    if enrolled:
+        store.save(spk.Enrolment(FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0}))
+    weakref.finalize(store, shutil.rmtree, tmp, True)
+    return store
+
+
 def temp_personas(record_event=lambda event, **fields: None) -> sp.PersonaStore:
     """A persona store in a fresh temporary directory (removed with the store), seeded with
     Angie on af_heart at 1.0 as the daemon seeds it."""
@@ -410,6 +429,13 @@ class FakeEngines:
     def transcribe(self, audio: np.ndarray) -> str:
         self.log.append(("transcribe",))
         return self.heard
+
+    def transcribe_timed(self, audio: np.ndarray) -> list[tuple[float, float, str]]:
+        self.log.append(("transcribe",))
+        return [(0.0, len(audio) / eng.STT_RATE, self.heard)]
+
+    def embed(self, audio: np.ndarray) -> np.ndarray:
+        return FAKE_VOICE
 
 
 class ScriptedLink:
@@ -468,7 +494,7 @@ class ScriptedLink:
 
     def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
         self.log.append(("record",))
-        return np.zeros(eng.STT_RATE, dtype=np.float32)
+        return np.zeros(3 * eng.STT_RATE, dtype=np.float32)  # long enough to verify the speaker
 
     def play(self, audio, rate, speech_from=None, pulse_colour=None) -> None:
         self.log.append(("cue",))
@@ -510,15 +536,15 @@ def _locked(name: str):
     return op
 
 
-for _name in ("speak", "listen", "converse", "call", "hang_up"):
+for _name in ("speak", "listen", "converse", "call", "hang_up", "enrol_voice"):
     setattr(LockedService, _name, _locked(_name))
 
 
 def locked_service(link, engines, settings: dict, record_event, personas: sp.PersonaStore | None = None) -> LockedService:
     """`personas` defaults to a fresh store whose events are not recorded (the link's event
     list stays the service's own)."""
-    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), settings,
-                         ServiceLock(record_event))
+    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), temp_voiceprints(),
+                         settings, ServiceLock(record_event))
 
 
 class HoldServiceCase(unittest.TestCase):
@@ -639,7 +665,7 @@ class TestHoldLoop(HoldServiceCase):
         self.link.cuts = [(1, False)]
         self.link.holds = [(3.0, proto.CMD_RESUME)]
         result = self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
-        self.assertEqual(result, {"text": "hi Angie", proto.REPLY_HELD_SECONDS: 3.0})
+        self.assertEqual(result, {"text": HEARD, proto.REPLY_HELD_SECONDS: 3.0})
         names = [e[0] for e in self.log]
         self.assertLess(names.index("watch_for"), names.index("record"))
 
@@ -709,6 +735,7 @@ class TestPhraseSettings(unittest.TestCase):
                "SPEAK_HOLD_PHRASE": "hold on", "SPEAK_RESUME_PHRASE": "continue", "TZ": "America/Los_Angeles",
                "SPEAK_PERSONAS_FILE": "/var/lib/speak/personas.json",
                "SPEAK_MISSED_CALLS_FILE": "/var/lib/speak/missed_calls.json",
+               "SPEAK_VOICEPRINT_FILE": "/var/lib/speak/voiceprint.json",
                "SPEAK_PULSE_TARGET": "proxmox01.home.arpa:6743"}
         with mock.patch.dict(os.environ, env):
             self.assertEqual(d.load_settings()["phrases"], {"hold on": proto.CMD_HOLD, "continue": proto.CMD_RESUME})

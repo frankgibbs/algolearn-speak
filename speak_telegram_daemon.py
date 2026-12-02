@@ -81,8 +81,10 @@ from urllib.parse import urlsplit
 import numpy as np
 
 import speak_protocol as proto
+import speak_speakers as spk
 import speak_telegram as tg
-from speak_engines import STT_RATE, TTS_RATE, WHISPER_DEVICE, Engines, Voice, split_sentences
+from speak_engines import (SPEAKER_MODEL, SPEAKER_REVISION, STT_RATE, TTS_RATE, WHISPER_DEVICE, Engines, Voice,
+                           split_sentences)
 from speak_personas import PersonaStore
 from speak_tone import chime_pcm, cue_pcm, switch_pcm
 
@@ -95,7 +97,8 @@ DEBUG_LOGGERS = ("speak", "pytgcalls", "ntgcalls", "telethon")   # ntgcalls' nat
 REQUIRED_TELEGRAM_ENV = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSION", "TELEGRAM_CALL_TARGET")
 REQUIRED_SPEAK_ENV = ("SPEAK_KOKORO_MODEL", "SPEAK_VOICE", "SPEAK_SPEED", "SPEAK_WHISPER_MODEL",
                       "SPEAK_LANGUAGE", "SPEAK_QUIET_HOURS", "SPEAK_HOLD_PHRASE", "SPEAK_RESUME_PHRASE",
-                      "SPEAK_PERSONAS_FILE", "SPEAK_MISSED_CALLS_FILE", "SPEAK_PULSE_TARGET", "TZ")
+                      "SPEAK_PERSONAS_FILE", "SPEAK_MISSED_CALLS_FILE", "SPEAK_VOICEPRINT_FILE", "SPEAK_PULSE_TARGET",
+                      "TZ")
 BIND_HOST = "0.0.0.0"   # open to the LAN by design (owner decision 4); no auth, no TLS
 WHISPER_HTTP_PORT = 9000   # the retired whisper-service's port, so its clients need no change
 TRANSCRIBE_TOOL = "transcribe"   # how status names an HTTP transcription holding the audio lock
@@ -637,12 +640,13 @@ class SpeakService:
     Every method runs with the audio lock held; `lock` is that AudioLock, for the floor
     (take_floor where the turn moves, yield_floor where an op gives the floor up)."""
 
-    def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls, settings: dict,
-                 lock: AudioLock) -> None:
+    def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls,
+                 voiceprints: spk.VoiceprintStore, settings: dict, lock: AudioLock) -> None:
         self.link = link
         self.engines = engines
         self.personas = personas
         self.missed = missed
+        self.voiceprints = voiceprints
         self.lock = lock
         self.quiet_hours = settings["SPEAK_QUIET_HOURS"]
         self.quiet_window = settings["quiet_window"]
@@ -850,29 +854,45 @@ class SpeakService:
         return {**reply, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1),
                 proto.REPLY_INTERRUPTION: spoken.interruption}
 
-    def _listen(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> str:
-        """The ear-open beep, the capture, Whisper, then the rising two-note chime.
-
-        Owner decisions 2026-10-16: no ear-closed beep and no spoken ack; the rising chime
-        is back, played once Whisper has the transcript, so the owner hears "you're done, I
-        heard you" (it is distinct from the ear-open beep). Whisper never overlaps outgoing
-        audio: record() returns only after the ear-open beep has played and the capture is
-        done, nothing is queued before Whisper finishes, and the chime is queued only after.
-        A call that ends right after the capture still has its words transcribed: the chime's
-        failure on that dropped call is skipped (_after_capture) and guard_call then raises
-        "call ended" with the transcript."""
+    def _capture(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float
+                 ) -> tuple[np.ndarray, list[spk.Segment], str]:
+        """The ear-open beep, the capture and Whisper: (audio, Whisper's segments, the words).
+        Nobody spoke: the low cue and NoSpeech. Speech with no words raises."""
         audio = self.link.record(max_seconds, silence_seconds, start_timeout_seconds,
                                  cue_pcm(880.0, 0.5, 0.5, 0.2), TTS_RATE)
         if audio is tg.TIMEOUT:
             self._cue(330.0)
             raise NoSpeech(f"no speech detected within {start_timeout_seconds:.0f}s")
         t0 = time.time()
-        text = self.engines.transcribe(audio)
+        segments = [spk.Segment(start, end, text) for start, end, text in self.engines.transcribe_timed(audio)]
+        text = "".join(seg.text for seg in segments).strip()
         log.info("listen: %.1fs of audio transcribed in %.1fs: %r", len(audio) / STT_RATE, time.time() - t0, text)
         if not text:
             raise RuntimeError(f"speech was detected ({len(audio) / STT_RATE:.1f}s) but Whisper returned no text")
+        return audio, segments, text
+
+    def _listen(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> str:
+        """The ear-open beep, the capture, Whisper, the rising two-note chime, then the speaker
+        label (docs/DESIGN_REMOTE_DAEMON.md section 12): the returned transcript starts with
+        "[speaker: ...]" (speak_speakers.label_transcript).
+
+        Owner decisions 2026-10-16: no ear-closed beep and no spoken ack; the rising chime
+        is back, played once Whisper has the transcript, so the owner hears "you're done, I
+        heard you" (it is distinct from the ear-open beep). Whisper never overlaps outgoing
+        audio: record() returns only after the ear-open beep has played and the capture is
+        done, nothing is queued before Whisper finishes, and the chime is queued only after.
+        The speaker check runs while the chime plays. A call that ends right after the
+        capture still has its words transcribed and labelled: the chime's failure on that
+        dropped call is skipped (_after_capture) and guard_call then raises "call ended" with
+        the transcript."""
+        audio, segments, text = self._capture(max_seconds, silence_seconds, start_timeout_seconds)
         self._after_capture(lambda: self.link.play(chime_pcm(), TTS_RATE))   # captured
-        return text
+        t0 = time.time()
+        voiceprint, why = self.voiceprints.current()
+        labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprint, why)
+        log.info("listen: speaker %s in %.2fs (checks %s)", labelled.label, time.time() - t0, list(labelled.checks))
+        self.link.record_event(spk.LABEL_EVENT, label=labelled.label, checks=list(labelled.checks))
+        return labelled.text
 
     # -- tool ops (lock held)
 
@@ -952,6 +972,40 @@ class SpeakService:
         if spoken.interruption is not None:
             return self._hold_expired(sess, "converse", spoken, {})
         return {"text": heard, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1)}
+
+    def enrol_voice(self, sess: Session, text: str, client_left: Callable[[], bool]) -> dict:
+        """The owner's voiceprint (docs/DESIGN_REMOTE_DAEMON.md 12.3): `text` (asking him to talk
+        alone for about half a minute) is spoken as converse speaks, then one long capture
+        (proto.ENROL_* limits), Whisper, and speak_speakers.enrol over its speech. A good one
+        replaces the stored voiceprint; a refused one (too little speech, not one consistent
+        voice) stores nothing and raises ValueError saying why. The chime plays either way:
+        the words were heard. Reply {"voiceprint": the stored fields but the embedding, "text":
+        the words, unlabelled}. A hold that expired during `text` ends as converse's does."""
+        self.require_call(sess, "enrol_voice")
+        self._spoken_text(text)
+        self._take_turn(sess, "enrol_voice")
+        box: dict[str, Spoken] = {}
+
+        def round_trip():
+            box["spoken"] = spoken = self._speak(sess.speaker, text, client_left)
+            if spoken.interruption is not None:
+                return None
+            captured = self._capture(proto.ENROL_MAX_SECONDS, proto.ENROL_SILENCE_SECONDS,
+                                     proto.ENROL_START_TIMEOUT_SECONDS)
+            self._after_capture(lambda: self.link.play(chime_pcm(), TTS_RATE))
+            return captured
+
+        captured = self.guard_call(sess, "enrol_voice", round_trip)
+        spoken = box["spoken"]
+        if spoken.interruption is not None:
+            return self._hold_expired(sess, "enrol_voice", spoken, {})
+        audio, segments, words = captured
+        enrolment = spk.enrol(audio, segments, self.engines.embed)   # ValueError: nothing stored
+        stored = self.voiceprints.save(enrolment)
+        log.info("voiceprint enrolled by %r: %s", sess.speaker.project, stored)
+        self.link.record_event(spk.ENROL_EVENT, project=sess.speaker.project, speech_seconds=stored["speech_seconds"],
+                               windows=stored["windows"], self_scores=stored["self_scores"])
+        return {"voiceprint": stored, "text": words, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1)}
 
     def call(self, sess: Session, greeting: str, override_quiet_hours: bool, max_seconds: float,
              silence_seconds: float, start_timeout_seconds: float) -> dict:
@@ -1393,15 +1447,15 @@ class _WhisperHTTPServer(ThreadingHTTPServer):
 class SpeakDaemon:
     """Owns the link, the engines, the audio lock, the TCP server and the HTTP whisper API."""
 
-    def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls, settings: dict,
-                 debug: DebugControl,
+    def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls,
+                 voiceprints: spk.VoiceprintStore, settings: dict, debug: DebugControl,
                  port: int = proto.DAEMON_PORT, on_restart: Callable[[str], None] | None = None,
                  http_port: int = WHISPER_HTTP_PORT) -> None:
         self.link = link
         self.personas = personas
         self.missed = missed
         self.lock = AudioLock(link.record_event)
-        self.service = SpeakService(link, engines, personas, missed, settings, self.lock)
+        self.service = SpeakService(link, engines, personas, missed, voiceprints, settings, self.lock)
         self.port = port
         self.http_port = http_port
         self.on_restart = on_restart   # main(): exit 1 so compose restarts the container
@@ -1496,7 +1550,8 @@ class SpeakDaemon:
             return {"missed_calls": self.missed.list()}
         if op == proto.OP_STATUS:
             busy, current_tool, waiting = self.lock.snapshot()
-            return {"busy": busy, "current_tool": current_tool, "waiting": waiting, "call": link.info()}
+            return {"busy": busy, "current_tool": current_tool, "waiting": waiting, "call": link.info(),
+                    "voiceprint": self.service.voiceprints.info()}
         if op == proto.OP_DEBUG:
             n = _debug_lines(req)
             return {"daemon": "running", "pid": os.getpid(),
@@ -1533,6 +1588,8 @@ class SpeakDaemon:
                     result = svc.listen(sess, *_listen_args(req))
                 elif op == proto.OP_CONVERSE:
                     result = svc.converse(sess, _text(req, "text"), *_listen_args(req), client_left)
+                elif op == proto.OP_ENROL_VOICE:
+                    result = svc.enrol_voice(sess, _text(req, "text"), client_left)
                 elif op == proto.OP_CALL:
                     result = svc.call(sess, _text(req, "greeting"), _flag(req, "override_quiet_hours"),
                                       *_listen_args(req))
@@ -1625,7 +1682,9 @@ def main() -> None:
         personas = PersonaStore.open(settings["SPEAK_PERSONAS_FILE"], engines.voices, settings["SPEAK_VOICE"],
                                      settings["SPEAK_SPEED"], settings["tz"], link.record_event)
         missed = MissedCalls.open(settings["SPEAK_MISSED_CALLS_FILE"], settings["tz"])
-        daemon = SpeakDaemon(link, engines, personas, missed, settings, debug, on_restart=restart)
+        voiceprints = spk.VoiceprintStore.open(settings["SPEAK_VOICEPRINT_FILE"], settings["tz"], SPEAKER_MODEL,
+                                               SPEAKER_REVISION)
+        daemon = SpeakDaemon(link, engines, personas, missed, voiceprints, settings, debug, on_restart=restart)
         daemon.start()
         stop.wait()
         daemon.stop()
