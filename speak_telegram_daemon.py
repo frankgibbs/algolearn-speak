@@ -98,7 +98,7 @@ REQUIRED_TELEGRAM_ENV = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSI
 REQUIRED_SPEAK_ENV = ("SPEAK_KOKORO_MODEL", "SPEAK_VOICE", "SPEAK_SPEED", "SPEAK_WHISPER_MODEL",
                       "SPEAK_LANGUAGE", "SPEAK_QUIET_HOURS", "SPEAK_HOLD_PHRASE", "SPEAK_RESUME_PHRASE",
                       "SPEAK_PERSONAS_FILE", "SPEAK_MISSED_CALLS_FILE", "SPEAK_VOICEPRINT_FILE", "SPEAK_PULSE_TARGET",
-                      "TZ")
+                      "SPEAK_REPLY_CLIPS_DIR", "SPEAK_REPLY_CLIPS_MAX_MB", "TZ")
 BIND_HOST = "0.0.0.0"   # open to the LAN by design (owner decision 4); no auth, no TLS
 WHISPER_HTTP_PORT = 9000   # the retired whisper-service's port, so its clients need no change
 TRANSCRIBE_TOOL = "transcribe"   # how status names an HTTP transcription holding the audio lock
@@ -224,7 +224,11 @@ def load_settings() -> dict:
         raise RuntimeError(f"SPEAK_SPEED={env['SPEAK_SPEED']!r} is not a number") from None
     if not proto.PERSONA_SPEED_MIN <= speed <= proto.PERSONA_SPEED_MAX:   # the speed every new persona starts with
         raise RuntimeError(f"SPEAK_SPEED={speed} must be from {proto.PERSONA_SPEED_MIN} to {proto.PERSONA_SPEED_MAX}")
-    return {**env, "SPEAK_SPEED": speed, "tz": tz, "quiet_window": parse_quiet_hours(env["SPEAK_QUIET_HOURS"]),
+    try:
+        clips_max_mb = int(env["SPEAK_REPLY_CLIPS_MAX_MB"])
+    except ValueError:
+        raise RuntimeError(f"SPEAK_REPLY_CLIPS_MAX_MB={env['SPEAK_REPLY_CLIPS_MAX_MB']!r} is not a whole number") from None
+    return {**env, "SPEAK_SPEED": speed, "SPEAK_REPLY_CLIPS_MAX_MB": clips_max_mb, "tz": tz, "quiet_window": parse_quiet_hours(env["SPEAK_QUIET_HOURS"]),
             "phrases": parse_phrases(env["SPEAK_HOLD_PHRASE"], env["SPEAK_RESUME_PHRASE"]),
             "pulse_target": tg.parse_pulse_target(env["SPEAK_PULSE_TARGET"])}
 
@@ -641,12 +645,13 @@ class SpeakService:
     (take_floor where the turn moves, yield_floor where an op gives the floor up)."""
 
     def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls,
-                 voiceprints: spk.VoiceprintStore, settings: dict, lock: AudioLock) -> None:
+                 voiceprints: spk.VoiceprintStore, clips: spk.ReplyClips, settings: dict, lock: AudioLock) -> None:
         self.link = link
         self.engines = engines
         self.personas = personas
         self.missed = missed
         self.voiceprints = voiceprints
+        self.clips = clips   # every labelled reply's audio, for recalibration (design 12.8)
         self._authenticated_call: str | None = None   # the call key with a verified Frank reply (12.7)
         self.lock = lock
         self.quiet_hours = settings["SPEAK_QUIET_HOURS"]
@@ -904,8 +909,25 @@ class SpeakService:
                  authenticated, list(labelled.checks))
         self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
                                verified=verified, checks=list(labelled.checks))
+        self._keep_clip(call, audio, segments, text, labelled, authenticated, verified)
         self._learn_voice(call, audio, segments, verified)
         return labelled.text
+
+    def _keep_clip(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str,
+                   labelled: spk.Labelled, authenticated: bool, verified: bool) -> None:
+        """The reply's audio and its scores, kept for recalibrating ACCEPT (DECISION (Frank,
+        2026-12-02), design 12.8). The label is already decided: a failed write is logged and
+        recorded as CLIP_FAILED_EVENT, and the transcript is returned as labelled."""
+        try:
+            kept = self.clips.save(audio, segments, skip_seconds=tg.PRE_ROLL_SECONDS, call=call, label=labelled.label, authenticated=authenticated,
+                                   verified=verified, checks=labelled.checks, text=text)
+        except Exception as e:
+            log.exception("reply clips: keeping this reply's audio failed")
+            self.link.record_event(spk.CLIP_FAILED_EVENT, call=call, error=f"{type(e).__name__}: {e}")
+            return
+        if kept is not None:
+            log.info("reply clips: kept %s", kept)
+            self.link.record_event(spk.CLIP_EVENT, call=call, **kept)
 
     def _learn_voice(self, call: str, audio: np.ndarray, segments: list[spk.Segment], verified: bool) -> None:
         """Passive enrolment (owner decision 2026-12-02, docs/DESIGN_REMOTE_DAEMON.md 12.6): every
@@ -1486,14 +1508,14 @@ class SpeakDaemon:
     """Owns the link, the engines, the audio lock, the TCP server and the HTTP whisper API."""
 
     def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls,
-                 voiceprints: spk.VoiceprintStore, settings: dict, debug: DebugControl,
+                 voiceprints: spk.VoiceprintStore, clips: spk.ReplyClips, settings: dict, debug: DebugControl,
                  port: int = proto.DAEMON_PORT, on_restart: Callable[[str], None] | None = None,
                  http_port: int = WHISPER_HTTP_PORT) -> None:
         self.link = link
         self.personas = personas
         self.missed = missed
         self.lock = AudioLock(link.record_event)
-        self.service = SpeakService(link, engines, personas, missed, voiceprints, settings, self.lock)
+        self.service = SpeakService(link, engines, personas, missed, voiceprints, clips, settings, self.lock)
         self.port = port
         self.http_port = http_port
         self.on_restart = on_restart   # main(): exit 1 so compose restarts the container
@@ -1722,7 +1744,9 @@ def main() -> None:
         missed = MissedCalls.open(settings["SPEAK_MISSED_CALLS_FILE"], settings["tz"])
         voiceprints = spk.VoiceprintStore.open(settings["SPEAK_VOICEPRINT_FILE"], settings["tz"], SPEAKER_MODEL,
                                                SPEAKER_REVISION)
-        daemon = SpeakDaemon(link, engines, personas, missed, voiceprints, settings, debug, on_restart=restart)
+        clips = spk.ReplyClips.open(settings["SPEAK_REPLY_CLIPS_DIR"], settings["SPEAK_REPLY_CLIPS_MAX_MB"] * 1024 * 1024,
+                                    settings["tz"])
+        daemon = SpeakDaemon(link, engines, personas, missed, voiceprints, clips, settings, debug, on_restart=restart)
         daemon.start()
         stop.wait()
         daemon.stop()

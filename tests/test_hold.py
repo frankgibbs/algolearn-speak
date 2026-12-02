@@ -389,6 +389,14 @@ def temp_voiceprints(enrolled: bool = True) -> spk.VoiceprintStore:
     return store
 
 
+def temp_clips() -> spk.ReplyClips:
+    """A reply clip store in a fresh temporary directory (removed with the store)."""
+    tmp = tempfile.mkdtemp(prefix="speak-clips-")
+    store = spk.ReplyClips.open(tmp, spk.CLIP_MIN_MAX_BYTES, zoneinfo.ZoneInfo("America/Los_Angeles"))
+    weakref.finalize(store, shutil.rmtree, tmp, True)
+    return store
+
+
 def temp_personas(record_event=lambda event, **fields: None) -> sp.PersonaStore:
     """A persona store in a fresh temporary directory (removed with the store), seeded with
     Angie on af_heart at 1.0 as the daemon seeds it."""
@@ -543,7 +551,7 @@ for _name in ("speak", "listen", "converse", "call", "hang_up", "enrol_voice"):
 def locked_service(link, engines, settings: dict, record_event, personas: sp.PersonaStore | None = None) -> LockedService:
     """`personas` defaults to a fresh store whose events are not recorded (the link's event
     list stays the service's own)."""
-    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), temp_voiceprints(),
+    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(),
                          settings, ServiceLock(record_event))
 
 
@@ -736,7 +744,8 @@ class TestPhraseSettings(unittest.TestCase):
                "SPEAK_PERSONAS_FILE": "/var/lib/speak/personas.json",
                "SPEAK_MISSED_CALLS_FILE": "/var/lib/speak/missed_calls.json",
                "SPEAK_VOICEPRINT_FILE": "/var/lib/speak/voiceprint.json",
-               "SPEAK_PULSE_TARGET": "proxmox01.home.arpa:6743"}
+               "SPEAK_PULSE_TARGET": "proxmox01.home.arpa:6743",
+               "SPEAK_REPLY_CLIPS_DIR": "/var/lib/speak/replies", "SPEAK_REPLY_CLIPS_MAX_MB": "500"}
         with mock.patch.dict(os.environ, env):
             self.assertEqual(d.load_settings()["phrases"], {"hold on": proto.CMD_HOLD, "continue": proto.CMD_RESUME})
         env.pop("SPEAK_HOLD_PHRASE")

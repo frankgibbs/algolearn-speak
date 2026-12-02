@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 .env
 *.ips
+
+# reply clips copied off the speak_state volume for recalibration (design 12.8): never committed
+*.wav
+replies/

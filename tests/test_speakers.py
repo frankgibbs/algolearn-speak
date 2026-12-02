@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import wave
 import zoneinfo
 from unittest import mock
 
@@ -27,7 +28,7 @@ import speak_speakers as spk  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 from test_floor import FloorServiceCase  # noqa: E402
-from test_hold import FAKE_VOICE, HEARD, NEVER_LEFT, temp_voiceprints  # noqa: E402
+from test_hold import FAKE_VOICE, HEARD, NEVER_LEFT, temp_clips, temp_voiceprints  # noqa: E402
 
 TZ = zoneinfo.ZoneInfo("America/Los_Angeles")
 RATE = spk.RATE
@@ -540,7 +541,129 @@ class TestReplyWindows(unittest.TestCase):
         self.assertEqual(spk.reply_windows(audio, [seg(0, 2.9)], by_mix).shape, (0, spk.EMBEDDING_DIM))
 
 
+class TestReplyClips(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="speak-clips-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def open(self, max_bytes: int = spk.CLIP_MIN_MAX_BYTES) -> spk.ReplyClips:
+        return spk.ReplyClips.open(self.dir, max_bytes, TZ)
+
+    def save(self, store, audio, segments, label=spk.OWNER, skip=0.0):
+        return store.save(audio, segments, skip_seconds=skip, call="b:1", label=label, authenticated=False, verified=True,
+                          checks=[{"kind": "chunk", "seconds": 2.0, "score": 0.95, "threshold": 0.925, "passed": True}],
+                          text="hi Angie")
+
+    def test_keeps_the_speech_span_and_its_scores(self):
+        store = self.open()
+        audio = np.concatenate([np.full(RATE, 0.5, np.float32), np.full(3 * RATE, 0.25, np.float32),
+                                np.full(RATE, 0.5, np.float32)])     # 1 s before, 3 s of speech, 1 s after
+        kept = self.save(store, audio, [seg(1.0, 2.5, "hi"), seg(2.5, 4.0, " Angie"), seg(4.0, 5.0, " ")])
+        self.assertEqual(kept["seconds"], 3.0)
+        with wave.open(os.path.join(self.dir, kept["clip"] + ".wav")) as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()), (1, 2, RATE, 3 * RATE))
+            pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+        self.assertTrue(np.all(pcm == int(0.25 * 32767)))
+        with open(os.path.join(self.dir, kept["clip"] + ".json")) as f:
+            side = json.load(f)
+        self.assertEqual(side["label"], spk.OWNER)
+        self.assertEqual(side["checks"][0]["score"], 0.95)
+        self.assertEqual(side["segments"], [{"start": 0.0, "end": 1.5, "text": "hi"},
+                                            {"start": 1.5, "end": 3.0, "text": " Angie"}])
+        self.assertEqual((side["call"], side["verified"], side["text"]), ("b:1", True, "hi Angie"))
+
+    def test_the_pre_roll_is_left_out(self):
+        store = self.open()
+        audio = np.concatenate([np.full(RATE // 2, 0.5, np.float32), np.full(2 * RATE, 0.25, np.float32)])
+        kept = self.save(store, audio, [seg(0.0, 2.5, "hi Angie")], skip=0.5)
+        self.assertEqual(kept["seconds"], 2.0)
+        with wave.open(os.path.join(self.dir, kept["clip"] + ".wav")) as w:
+            self.assertTrue(np.all(np.frombuffer(w.readframes(w.getnframes()), dtype="<i2") == int(0.25 * 32767)))
+
+    def test_a_clip_bigger_than_the_cap_is_refused_unwritten(self):
+        store = self.open()
+        self.save(store, np.zeros(RATE, np.float32), [seg(0, 1)])
+        with self.assertRaisesRegex(ValueError, "bigger than"):
+            self.save(store, np.zeros(400 * RATE, np.float32), [seg(0, 400)])
+        self.assertEqual(len(os.listdir(self.dir)), 2)
+
+    def test_a_failed_removal_keeps_the_old_clip_counted(self):
+        store = self.open()
+        audio = np.zeros(60 * RATE, np.float32)
+        for _ in range(5):
+            self.save(store, audio, [seg(0, 60)])
+        before = len(store._index)
+        with mock.patch("os.unlink", side_effect=OSError("EIO")):
+            with self.assertRaisesRegex(RuntimeError, "removing the old clip"):
+                self.save(store, audio, [seg(0, 60)])
+        self.assertEqual(len(store._index), before + 1)
+        self.assertEqual(sum(os.path.getsize(os.path.join(self.dir, f)) for f in os.listdir(self.dir)), store.total_bytes())
+
+    def test_leftover_tmp_files_are_removed_at_start(self):
+        open(os.path.join(self.dir, "x.wav.tmp"), "wb").close()
+        self.open()
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_no_words_keeps_nothing(self):
+        store = self.open()
+        self.assertIsNone(self.save(store, np.zeros(RATE, np.float32), [seg(0, 1, " ")]))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_the_oldest_are_removed_past_the_cap(self):
+        store = self.open()
+        audio = np.zeros(60 * RATE, np.float32)        # 1.92 MB a clip
+        names = [self.save(store, audio, [seg(0, 60)])["clip"] for _ in range(8)]
+        self.assertLessEqual(store.total_bytes(), spk.CLIP_MIN_MAX_BYTES)
+        on_disk = sorted({f.rsplit(".", 1)[0] for f in os.listdir(self.dir)})
+        self.assertEqual(on_disk, names[-len(on_disk):])
+        self.assertLess(len(on_disk), 8)
+        self.assertEqual(sum(os.path.getsize(os.path.join(self.dir, f)) for f in os.listdir(self.dir)), store.total_bytes())
+
+    def test_reopen_counts_what_is_there_and_prunes_to_a_smaller_cap(self):
+        store = self.open()
+        audio = np.zeros(60 * RATE, np.float32)
+        for _ in range(5):
+            self.save(store, audio, [seg(0, 60)])
+        again = self.open()
+        self.assertEqual(again.total_bytes(), store.total_bytes())
+        self.assertEqual(again.save(audio, [seg(0, 60)], skip_seconds=0.0, call="b:2", label=spk.OTHER, authenticated=False,
+                                    verified=False, checks=[], text="x")["clips"], 5)
+
+    def test_a_cap_too_small_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "at least"):
+            self.open(spk.CLIP_MIN_MAX_BYTES - 1)
+
+    def test_a_failed_write_leaves_no_pair(self):
+        store = self.open()
+        with mock.patch("json.dump", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.save(store, np.zeros(RATE, np.float32), [seg(0, 1)])
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(store.total_bytes(), 0)
+
+    def test_settings_and_compose_name_the_store(self):
+        for name in ("SPEAK_REPLY_CLIPS_DIR", "SPEAK_REPLY_CLIPS_MAX_MB"):
+            self.assertIn(name, d.REQUIRED_SPEAK_ENV)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docker-compose.yml")) as f:
+            compose = f.read()
+        self.assertIn("SPEAK_REPLY_CLIPS_DIR: /var/lib/speak/replies", compose)
+        self.assertIn('SPEAK_REPLY_CLIPS_MAX_MB: "500"', compose)
+
+
 class TestServiceLabels(FloorServiceCase):
+    def test_each_reply_is_kept_with_its_label(self):
+        self.svc.clips = temp_clips()
+        self.svc.listen(self.req(), 120, 2.0, 45)
+        (_e, fields), = [(e, f) for e, f in self.link.events if e == spk.CLIP_EVENT]
+        with open(os.path.join(self.svc.clips.directory, fields["clip"] + ".json")) as f:
+            self.assertEqual(json.load(f)["label"], spk.OWNER)
+
+    def test_a_failed_clip_still_returns_the_labelled_reply(self):
+        self.svc.clips = mock.Mock(save=mock.Mock(side_effect=OSError("disk full")))
+        with self.assertLogs("speak.daemon", "ERROR"):
+            self.assertEqual(self.svc.listen(self.req(), 120, 2.0, 45)["text"], HEARD)
+        self.assertEqual([f["error"] for e, f in self.link.events if e == spk.CLIP_FAILED_EVENT], ["OSError: disk full"])
+
     def test_listen_and_converse_carry_the_label(self):
         self.assertEqual(self.svc.listen(self.req(), 120, 2.0, 45)["text"], HEARD)
         self.assertEqual(self.svc.converse(self.req(), self.TEXT, 120, 2.0, 45, NEVER_LEFT)["text"], HEARD)

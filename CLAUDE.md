@@ -798,6 +798,8 @@ the phone has signal.
 | `SPEAK_VOICE` | `af_heart` | The voice the seeded Angie and every new persona start with. English voices only (`af_*` American female, `am_*` male, `bf_*`/`bm_*` British, spoken with American pronunciation), one of `ENGLISH_VOICES`; any other stops the daemon |
 | `SPEAK_SPEED` | `1.0` | The speed the seeded Angie and every new persona start with, 0.5 to 2.0 |
 | `SPEAK_PERSONAS_FILE` | `/var/lib/speak/personas.json` | The persona registry, on the `speak_state` volume. Its directory must exist at startup; a missing file is seeded with Angie |
+| `SPEAK_REPLY_CLIPS_DIR` | `/var/lib/speak/replies` | Each labelled reply's audio (WAV) and its scores (JSON sidecar), for recalibrating ACCEPT (docs/DESIGN_REMOTE_DAEMON.md 12.8). Required; created at startup |
+| `SPEAK_REPLY_CLIPS_MAX_MB` | `500` | Hard cap on the reply clips and sidecars together; the oldest are removed past it. Required, at least 10 |
 | `SPEAK_VOICEPRINT_FILE` | `/var/lib/speak/voiceprint.json` | The owner's voiceprint (`enrol_voice`), on the `speak_state` volume. Required; its directory must exist at startup. A missing file is not enrolled: every speaker label is "unverified"; a malformed one stops the daemon |
 | `SPEAK_WHISPER_MODEL` | `large-v3-turbo` | faster-whisper model name |
 | `SPEAK_LANGUAGE` | `en` | Whisper language |

@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import threading
+import wave
 from collections.abc import Callable, Sequence
 
 import numpy as np
@@ -689,3 +690,118 @@ class VoiceprintStore:
         finally:
             os.close(fd)
         self._data = data
+
+
+# ------------------------------------------------------------------ reply clips (12.8)
+
+CLIP_EVENT = "reply_clip_saved"           # call_debug: one reply's audio kept for recalibration
+CLIP_FAILED_EVENT = "reply_clip_failed"   # call_debug: keeping it failed; the reply was labelled as usual
+CLIP_MIN_MAX_BYTES = 10 * 1024 * 1024     # a cap under this would prune a long reply as soon as it is written
+
+
+class ReplyClips:
+    """Every labelled reply's audio, kept for recalibrating ACCEPT on Frank's real call audio
+    (DECISION (Frank, 2026-12-02), docs/DESIGN_REMOTE_DAEMON.md 12.8). One clip is the capture
+    from the later of `skip_seconds` (the capture's pre-roll: an echo of the ear-open beep from
+    his phone could sit in it) and the start of Whisper's first segment with words, to the end
+    of its last, as 16 kHz mono 16-bit WAV. The capture holds only incoming call audio; ours is
+    never mixed in. Beside it, <name>.json: the label, the checks with their scores and thresholds,
+    the call, authenticated, verified, the words, and the segments in seconds from the clip's
+    start. The clips and sidecars together stay under `max_bytes`: after each write the oldest
+    pairs are removed. Not thread-safe by itself; the daemon calls it with the audio lock held."""
+
+    def __init__(self, directory: str, max_bytes: int, tz: datetime.tzinfo,
+                 index: list[tuple[str, int]]) -> None:
+        self.directory = directory
+        self.max_bytes = max_bytes
+        self.tz = tz
+        self._index = index                       # (name, bytes of the pair), oldest first
+        self._seq = 0
+
+    @classmethod
+    def open(cls, directory: str, max_bytes: int, tz: datetime.tzinfo) -> "ReplyClips":
+        if max_bytes < CLIP_MIN_MAX_BYTES:
+            raise ValueError(f"the reply clip cap is {max_bytes} bytes; it must be at least {CLIP_MIN_MAX_BYTES}")
+        os.makedirs(directory, exist_ok=True)
+        for f in os.listdir(directory):
+            if f.endswith(".tmp"):          # a write cut short by a crash
+                os.unlink(os.path.join(directory, f))
+        names = sorted({f[:-len(".wav")] for f in os.listdir(directory) if f.endswith(".wav")}
+                       | {f[:-len(".json")] for f in os.listdir(directory) if f.endswith(".json")})
+        store = cls(directory, max_bytes, tz, [(n, store_size(directory, n)) for n in names])
+        store._prune()
+        log.info("reply clips: %d in %s, %.1f MB of a %.0f MB cap", len(store._index), directory,
+                 store.total_bytes() / 1e6, max_bytes / 1e6)
+        return store
+
+    def total_bytes(self) -> int:
+        return sum(size for _name, size in self._index)
+
+    def save(self, audio: np.ndarray, segments: Sequence[Segment], *, skip_seconds: float, call: str, label: str,
+             authenticated: bool, verified: bool, checks: Sequence[dict], text: str) -> dict | None:
+        """Keep one reply. None when Whisper found no words after `skip_seconds` (nothing to
+        keep). Raises on a clip bigger than the cap (nothing written), on a failed write (no
+        partial pair left) and on a failed prune (the clip is kept and still counted)."""
+        seconds = len(audio) / RATE
+        spans = [(max(skip_seconds, s.start), min(seconds, s.end), s.text) for s in segments if s.text.strip()]
+        spans = [(a, b, t) for a, b, t in spans if b > a]
+        if not spans:
+            return None
+        start, end = min(a for a, _b, _t in spans), max(b for _a, b, _t in spans)
+        clip = audio[int(start * RATE):int(end * RATE)]
+        if len(clip) * 2 + 4096 > self.max_bytes:
+            raise ValueError(f"a {len(clip) / RATE:.0f}s clip is bigger than the {self.max_bytes} byte cap; not kept")
+        now = datetime.datetime.now(self.tz)
+        self._seq += 1
+        name = f"{now.astimezone(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{self._seq:04d}"   # UTC: sorts in time order
+        sidecar = {"at": now.isoformat(timespec="milliseconds"), "call": call, "label": label,
+                   "authenticated": authenticated, "verified": verified, "checks": list(checks),
+                   "text": text, "seconds": round(len(clip) / RATE, 3), "rate": RATE,
+                   "segments": [{"start": round(a - start, 3), "end": round(b - start, 3), "text": t}
+                                for a, b, t in spans]}
+        pcm = (np.clip(clip, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        wav_path, json_path = self._paths(name)
+        try:
+            with wave.open(wav_path + ".tmp", "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(RATE)
+                w.writeframes(pcm)
+            with open(json_path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(sidecar, f, ensure_ascii=False, allow_nan=False)
+            os.replace(json_path + ".tmp", json_path)
+            os.replace(wav_path + ".tmp", wav_path)
+        except BaseException:
+            for p in (wav_path, json_path, wav_path + ".tmp", json_path + ".tmp"):
+                if os.path.exists(p):
+                    os.unlink(p)
+            raise
+        self._index.append((name, store_size(self.directory, name)))
+        pruned = self._prune()
+        return {"clip": name, "seconds": sidecar["seconds"], "pruned": pruned,
+                "clips": len(self._index), "mb": round(self.total_bytes() / 1e6, 1)}
+
+    def _paths(self, name: str) -> tuple[str, str]:
+        return os.path.join(self.directory, name + ".wav"), os.path.join(self.directory, name + ".json")
+
+    def _prune(self) -> int:
+        """Removes the oldest pairs until the total is at most max_bytes; how many were removed."""
+        pruned = 0
+        while self._index and self.total_bytes() > self.max_bytes:
+            name = self._index[0][0]
+            try:
+                for p in self._paths(name):
+                    if os.path.exists(p):
+                        os.unlink(p)
+            except OSError as e:     # what is left of the pair stays counted, so the cap is not lost
+                self._index[0] = (name, store_size(self.directory, name))
+                raise RuntimeError(f"removing the old clip {name} failed after {pruned} were removed: {e}") from e
+            self._index.pop(0)
+            pruned += 1
+        return pruned
+
+
+def store_size(directory: str, name: str) -> int:
+    """Bytes of one clip's WAV and sidecar (either may be missing)."""
+    return sum(os.path.getsize(p) for p in (os.path.join(directory, name + ext) for ext in (".wav", ".json"))
+               if os.path.exists(p))

@@ -1153,3 +1153,50 @@ The builder's design (`label_transcript`, `speak_speakers.py:168`):
   (`speak_protocol.py:110`): about 40 s of speech with his pauses, twice the
   20 s minimum, then the chime. It still ends sooner after 4 s of silence.
 
+
+### 12.8 Reply audio for recalibration (DECISION (Frank, 2026-12-02))
+
+DECISION (Frank, 2026-12-02): save reply audio, bounded, for recalibration.
+His words on the call: "Yeah, just don't let the disc fill up."
+
+Why (Verified, daemon log 2026-12-02 07:22 to 07:56): Frank's 21 chunk checks
+against his 07:22 enrolment scored 0.738 to 0.991, median 0.922; 12 of the 21
+fell under ACCEPT (0.925 to 0.937). ACCEPT is the 3 s impostor p99 of 12.4
+(0.933) on LibriSpeech, where the owner's p5 was 0.918; on Telegram his median
+is about that impostor p99. No reply audio was kept, so ACCEPT could not be
+re-measured on his real calls. The enrolment and reply paths were read and are
+the same (`_capture`, Whisper spans, `chunk_audio`, `embed` with L2
+normalisation, `cosine`).
+
+The builder's design (`ReplyClips`, `speak_speakers.py`; `_keep_clip`,
+`speak_telegram_daemon.py`):
+- Every labelled reply is kept: the capture from the later of its 0.5 s
+  pre-roll (`PRE_ROLL_SECONDS`) and the start of Whisper's first segment with
+  words, to the end of its last, 16 kHz mono 16-bit WAV, in
+  `SPEAK_REPLY_CLIPS_DIR` (`/var/lib/speak/replies`, on the `speak_state`
+  named volume on patrick). The capture holds only incoming call audio (our
+  audio is never mixed in) and starts after the ear-open beep was sent; an
+  echo of the beep from his phone arrives a round trip later and would sit in
+  the pre-roll, which is why the pre-roll is left out. Whisper's first segment
+  usually starts at 0, so the clip normally starts at 0.5 s.
+- A clip is written to `.tmp` names and renamed into place; leftover `.tmp`
+  files are removed at start. Names are UTC times, so they sort in order. A
+  clip bigger than the cap is refused without writing; a failed removal of an
+  old clip keeps it counted and is recorded as a failure.
+- Beside each clip a `.json` sidecar: time, call key, label, every check with
+  its seconds, score and threshold, `authenticated`, `verified`, the words, and
+  the segments in seconds from the clip's start.
+- Bound: `SPEAK_REPLY_CLIPS_MAX_MB` (500, required) caps the clips and
+  sidecars together; after each write the oldest pairs are removed until the
+  total is under the cap, and at start the directory is counted and pruned the
+  same way. At 32 kB a second, 500 MB is about 4.5 hours of his speech. A cap
+  under 10 MB is refused at start.
+- The label is decided before the clip is written: a failed write is logged
+  and recorded as `reply_clip_failed` in call_debug, and the reply is returned
+  as labelled. A kept clip is recorded as `reply_clip_saved`.
+- Clips never go into git; they are read off the volume with `docker cp` and
+  scored locally (scripts, `.venv`), never inside the container.
+- Passive refinement (12.6) already adds windows to the voiceprint only from a
+  reply verified by score (every check at ACCEPT) and only its windows that
+  reach the refine threshold against the anchor, so the recalibration does not
+  need learning paused.

@@ -29,6 +29,8 @@ services:
       SPEAK_PERSONAS_FILE: /var/lib/speak/personas.json   # docs/DESIGN_PERSONAS.md; seeded with Angie when missing
       SPEAK_MISSED_CALLS_FILE: /var/lib/speak/missed_calls.json   # unreturned missed calls; created empty when missing
       SPEAK_VOICEPRINT_FILE: /var/lib/speak/voiceprint.json   # the owner's voiceprint (enrol_voice); missing = labels "unverified"
+      SPEAK_REPLY_CLIPS_DIR: /var/lib/speak/replies   # each reply's audio + scores, for recalibration (design 12.8)
+      SPEAK_REPLY_CLIPS_MAX_MB: "500"                # hard cap on the clips; the oldest are removed past it
       SPEAK_PULSE_TARGET: proxmox01.home.arpa:6743   # case lights pulse with the persona's voice (lan/gpu/case-fan-loop/DESIGN-voice-pulse.md)
     volumes:
       - speak_models:/root/.cache/huggingface   # models download once, not on every rebuild
