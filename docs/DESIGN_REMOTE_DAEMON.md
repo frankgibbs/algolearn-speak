@@ -1378,6 +1378,96 @@ Limits:
   enrolment needs a new calibration run.
 - Rollback: restore `voiceprint.json.0722-backup` and revert the ACCEPT table.
 
+### 12.10 ACCEPT checked against his evening replies (PROPOSAL for Frank's decision, 2026-12-02)
+
+Status: a proposal. Nothing here is installed; the live table is still the 12.9
+one. Frank decides whether to adopt it.
+
+What was measured (Verified, `scripts/calibrate_replies.py`, run on the Mac CPU
+over clips and the live voiceprint file copied off patrick with `docker cp`):
+- Positives: every reply of the three evening calls of 2026-12-02, where Frank
+  spoke alone: 22f1918f:3 (17:58 to 18:15, 25 replies), ecea8eca:1 (18:58 to
+  19:41, 60 replies), 08f8286c:1 (19:59 to 20:20, 33 replies). Replies with
+  under 2 s of speech are not scored, as in the daemon. 135 chunks.
+- Print: the live file, the B58 anchor (32 windows) plus 7 passive refinement
+  windows (12.6), drift 0.9997 from the anchor. 6 of the 7 windows came from
+  these evening replies, so the positives leak slightly into the print.
+- Strangers: the 12.9 LibriSpeech set (40 speakers, Opus round trip), scored
+  against the same live print.
+
+CPU against GPU (Verified): each logged daemon check (CUDA, rounded to 3
+decimals) was matched to the same audio replayed against the print as it stood
+at that reply. 131 checks: mean difference -0.0001, mean |d| 0.0006, p95 |d|
+0.0016, max |d| 0.0041. The CPU calibration therefore needs a margin of about
+0.005 above the stranger max to hold on the GPU. The 12.9 table has margins of
+0.0017 to 0.0040, and at 2 s a negative one.
+
+Finding (Verified): refinement moved the stranger max. Against the live print
+the 2 s max is 0.9558 (0.9549 against the anchor), so one stranger chunk
+already passes the 12.9 2 s point of 0.955.
+
+Proposed table: at each length, the stranger max against the live print plus
+0.005, rounded up to the next thousandth.
+
+| Chunk | Stranger max (live print) | 12.9 ACCEPT | Margin | Proposed ACCEPT | Margin |
+|---|---|---|---|---|---|
+| 2 s | 0.9558 | 0.955 | -0.0008 (1 stranger passes) | 0.961 | +0.0052 |
+| 3 s | 0.9544 | 0.957 | +0.0026 | 0.960 | +0.0056 |
+| 4 s | 0.9593 | 0.961 | +0.0017 | 0.965 | +0.0057 |
+| 5 s | 0.9510 | 0.954 | +0.0030 | 0.956 | +0.0050 |
+| 6 s | 0.9390 | 0.943 | +0.0040 | 0.945 | +0.0060 |
+| 8 s | 0.9418 | 0.945 | +0.0032 | 0.947 | +0.0052 |
+| 10 s | 0.9401 | 0.943 | +0.0029 | 0.946 | +0.0059 |
+| 15 s | 0.9293 | 0.933 | +0.0037 | 0.935 | +0.0057 |
+
+No stranger chunk passes the proposed table at any length.
+
+His pass rate per chunk length (Verified, CPU, live print):
+
+| Length | Chunks | Median | Min | Pass, 12.9 | Pass, proposed |
+|---|---|---|---|---|---|
+| 2-3 s | 8 | 0.906 | 0.822 | 0% | 0% |
+| 3-4 s | 13 | 0.916 | 0.863 | 0% | 0% |
+| 4-5 s | 16 | 0.932 | 0.884 | 25.0% | 25.0% |
+| 5-6 s | 18 | 0.946 | 0.919 | 33.3% | 33.3% |
+| 6-8 s | 35 | 0.954 | 0.913 | 65.7% | 65.7% |
+| 8-10 s | 13 | 0.954 | 0.928 | 84.6% | 84.6% |
+| 10-15 s | 23 | 0.958 | 0.923 | 87.0% | 87.0% |
+| 15 s and over | 9 | 0.944 | 0.871 | 77.8% | 55.6% |
+| All | 135 | | | 52.6% | 51.1% |
+
+Authentication, each call replayed in order (a reply labelled Frank needs
+every chunk at ACCEPT and no sentence under REJECT):
+
+| Call | Scored replies | First authenticating reply, 12.9 / proposed | Replies that would authenticate, 12.9 / proposed |
+|---|---|---|---|
+| 22f1918f:3 | 14 | 1 / 1 | 9 / 9 |
+| ecea8eca:1 | 43 | 4 / 4 | 14 / 13 |
+| 08f8286c:1 | 17 | 3 / 3 | 4 / 4 |
+
+What the proposal costs and buys: every call still authenticates on the same
+reply. His chunk pass rate drops 1.5 points, all of it in chunks over 15 s,
+which after authentication matters only for `verified` (refinement). In return
+the table has a GPU-safe margin at every length and the 2 s stranger pass is
+closed.
+
+Not proposed, for the record: a table at the stranger p99.9 (0.927 to 0.937)
+would pass 68.9% of his chunks, but by construction lets about 1 in 1000
+stranger chunks through at each length.
+
+Limits:
+- His chunks under 4 s never pass either table (median 0.906 to 0.916 against
+  a stranger max of 0.954 to 0.956). A short reply can never authenticate a
+  call; the first long reply does.
+- The table is tied to the live print. Every refinement window moves the
+  stranger max, so the margin can shrink again; the check is to rerun
+  `scripts/calibrate_replies.py` on a fresh copy of the voiceprint file.
+- 22f1918f:3 predates word timing (18:41), so its chunks were cut from padded
+  spans.
+- Install, if adopted: the proposed table replaces `ACCEPT` in
+  `speak_speakers.py`, then the usual build and `docker compose up --build -d`.
+  Rollback is the 12.9 table.
+
 ## 13. Emotional speech, both directions (owner request 2026-12-02)
 
 ### 13.1 What the owner asked
