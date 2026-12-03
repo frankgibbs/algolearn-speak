@@ -94,11 +94,22 @@ class FakeApp:
         self.input_call = None   # like the library: drop_cache after the request
 
 
+class FakeBinding:
+    """py-tgcalls' ntgcalls binding (PyTgCalls._binding): the chats ntgcalls holds a connection to."""
+
+    def __init__(self):
+        self.held: set = set()
+
+    async def calls(self):
+        return {chat_id: object() for chat_id in self.held}
+
+
 class FakeCalls:
     """Scripted stand-in for PyTgCalls. `ring` is "answer", or an exception to raise from play()."""
 
     def __init__(self, client, ring="answer"):
         self._app = FakeApp()
+        self._binding = FakeBinding()
         self._wait_connect: dict = {}
         self.cleared: list = []
         self.library_connection_changes: list = []
@@ -872,6 +883,25 @@ class TestAudioFailure(AcceptedCase):
         self.assertEqual(self.link.state(), tg.NONE)
         self.assertEqual(self.link.info()["end_reason"], tg.END_FAILED)
         self.assertEqual(self.calls.left, 1)
+
+    def test_the_same_link_places_the_next_call(self):
+        """The failure ends this call attempt only: the link (no restart) dials and connects again."""
+        self.assertTrue(tg.is_audio_failure(_call(self.link)))
+        self.calls.ring, self.calls.accept_before_ring_error = "answer", False
+        self.assertEqual(_call(self.link), tg.ANSWERED)
+        self.assertEqual(self.link.state(), tg.CONNECTED)
+        self.assertEqual(self.link.info()["generation"], 2)
+
+    def test_a_connection_ntgcalls_still_holds_refuses_the_next_call(self):
+        """A teardown whose leave_call failed leaves ntgcalls holding the chat: the next call
+        raises before dialing, never a silent "answered" on the stale connection."""
+        self.assertTrue(tg.is_audio_failure(_call(self.link)))
+        self.calls._binding.held.add(USER_ID)
+        plays = len(self.calls.plays)
+        with self.assertRaisesRegex(RuntimeError, "ntgcalls still holds a connection"):
+            _call(self.link)
+        self.assertEqual(len(self.calls.plays), plays)   # nothing was dialed
+        self.assertEqual(self.link.state(), tg.NONE)
 
     def test_events_tell_the_story(self):
         _call(self.link)

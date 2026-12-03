@@ -682,5 +682,49 @@ class TestAbort(unittest.TestCase):
         self.assertIsNone(client._abort_var.get())
 
 
+class AudioFailingLink(TurnLink):
+    """The first call is answered but its media connect fails (as live 2026-12-03 13:09 PT:
+    TelegramServerError after ACCEPTED); every later call connects."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures = 1
+
+    def call(self, audio, rate, caller, pulse_colour) -> str:
+        if self.failures:
+            self.failures -= 1
+            self.generation += 1
+            self._state = tg.NONE   # _audio_failed tore the call down
+            return tg.AUDIO_FAILED_PREFIX + "TelegramServerError"
+        return super().call(audio, rate, caller, pulse_colour)
+
+
+class TestAudioFailureKeepsTheDaemon(unittest.TestCase):
+    """A failed audio connect ends that call attempt with its result; the daemon keeps
+    serving (it used to exit 1 and wait out a model reload under compose)."""
+
+    def setUp(self):
+        self.link = AudioFailingLink()
+        self.daemon = d.SpeakDaemon(self.link, FakeEngines([]), temp_personas(), temp_missed(), temp_voiceprints(),
+                                    temp_clips(), temp_mood(), SETTINGS, d.DebugControl(), port=0, http_port=0)
+        self.daemon.start()
+        self.addCleanup(self.daemon.stop)
+        p = mock.patch.object(client, "_daemon", ("127.0.0.1", self.daemon._server.server_address[1]))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_caller_gets_the_audio_failure_and_the_next_call_connects(self):
+        a = dict(ID_A)
+        as_session(a, client._persona_sync)
+        got = as_session(a, client._call_sync, "Hi Frank, it's Angie.", True, 120, 2.0, 45)
+        self.assertEqual(got, proto.AUDIO_FAILED_PREFIX + "TelegramServerError")
+        self.assertFalse(self.daemon.closing.is_set())
+        self.assertIsNotNone(self.daemon._server)   # still listening
+        got = as_session(a, client._call_sync, "Hi Frank, it's Angie, trying again.", True, 120, 2.0, 45)
+        self.assertTrue(got.startswith(proto.ANSWERED), got)
+        self.assertEqual(self.link.log.count("greeting"), 1)
+        self.assertEqual(self.link.state(), tg.CONNECTED)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -158,7 +158,7 @@ Daemon: set in `docker-compose.yml`'s `environment`, all required:
 ## Troubleshooting
 
 - **"speak daemon at ... is not reachable".** The container is down, still
-  loading models, or restarting after a failed call. Check `docker logs
+  loading models, or restarting after a deploy or a crash. Check `docker logs
   speak-telegram` on the daemon host.
 - **"needs a connected Telegram call".** There is no call. Place one with
   `call`.

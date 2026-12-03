@@ -634,10 +634,16 @@ repo):
 - **`load_env`** reads the four `TELEGRAM_*` values from the process
   environment, which compose fills from `.env`. It still fails at startup
   and names any value that is missing (`speak_telegram_daemon.py:351-358`).
-- **Restart on audio failure:** the daemon still exits 1 after replying.
-  `restart: unless-stopped` takes the place of launchd's `KeepAlive`. Until
-  the models reload, clients get "not reachable" (section 8 estimates how
-  long).
+- **Audio failure ends the call attempt, not the daemon (2026-12-03).**
+  `call` replies `answered but audio failed to connect: <error>`, the call is
+  torn down (leave_call, phone.discardCall) and the daemon keeps running.
+  It used to exit 1 after replying so `restart: unless-stopped` would
+  restart it with fresh ntgcalls state; that cost a full model reload per
+  media failure (2026-12-03 13:09 PT). The teardown already leaves
+  py-tgcalls clean: `_connect_call` drops `_wait_connect` and
+  `_p2p_configs` on the way out, and `leave_call` stops the ntgcalls
+  connection or raises `NotInCallError` when ntgcalls already dropped it.
+  `restart: unless-stopped` still covers crashes.
 - **Logs** go to stdout and stderr. Alloy ships them to Loki and Grafana, as
   it does for every patrick container (`lan/inventory.md`, "Containers on
   patrick").
@@ -700,8 +706,8 @@ have meant starting a GPU container.
 - At the low end of the estimates it is no worse than today.
 - The fixed parts are unchanged: the 6 s opener, the cues,
   `silence_seconds` of end-of-speech wait, and the "Processing." ack (ack removed 2026-10-16; the rising chime still plays after Whisper).
-- After an audio-failure restart, the daemon is unreachable for the engine
-  load time above. Today's launchd restart takes a few seconds.
+- An audio failure no longer restarts the daemon (section 7), so it costs
+  no engine reload.
 
 ## 9. Build plan, checks and cutover
 

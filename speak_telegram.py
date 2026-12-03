@@ -981,6 +981,12 @@ class TelegramLink:
         if not self._client.is_connected():
             raise RuntimeError("telegram link DOWN: the Telegram client is not connected; "
                                "the daemon reconnects it once Telethon gives up its own retries")
+        # A teardown whose leave_call failed (logged in _leave) can leave ntgcalls holding the
+        # owner's chat; py-tgcalls' play() would then only swap the stream (play.py: `chat_id in
+        # calls()`) and this call would report "answered" with no ring. Refuse loudly instead.
+        if self._user_id in await self._calls._binding.calls():
+            raise RuntimeError("ntgcalls still holds a connection to the owner from an earlier call that was "
+                               "not torn down (see the daemon log); restart the speak-telegram container")
         params = AudioParameters(CALL_RATE, CALL_CHANNELS)
         fd, opener = tempfile.mkstemp(prefix="speak-telegram-opener-", suffix=".wav")
         os.close(fd)
@@ -1135,8 +1141,10 @@ class TelegramLink:
 
     async def _audio_failed(self, error: BaseException) -> str:
         """The owner answered but the media connection failed (ntgcalls.TelegramServerError etc.):
-        discard the call and report it distinctly from "not answered". The daemon then exits so
-        compose's restart policy restarts it with fresh ntgcalls state (see SpeakDaemon)."""
+        discard the call and report it distinctly from "not answered". Only this call attempt ends:
+        py-tgcalls' _connect_call drops its own per-call state (_wait_connect, _p2p_configs) on the
+        way out, and _leave stops the ntgcalls connection (or confirms ntgcalls already dropped it),
+        so the daemon keeps running and the next call() dials fresh."""
         message = describe(error)
         log.error("call %d for %s: answered but audio failed to connect: %s", self._generation, self._caller, message)
         self._event("audio_failed", error=message)

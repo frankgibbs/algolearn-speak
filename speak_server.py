@@ -890,14 +890,12 @@ async def call(greeting: str, override_quiet_hours: bool = False, max_seconds: f
                                                  connection failed (they hear beeping,
                                                  then the call drops). This is NOT
                                                  "not answered": do not wait an hour.
-                                                 The call was torn down and the daemon
-                                                 container restarts itself a few
-                                                 seconds later with fresh state. Call
-                                                 `call_debug()` to see why; once it
-                                                 shows the daemon back up (small
-                                                 uptime_seconds, call state "none"),
-                                                 you may place ONE new call. Do not
-                                                 loop.
+                                                 The call was torn down; the daemon
+                                                 keeps running. Call `call_debug()` to
+                                                 see why, then you may place ONE new
+                                                 call right away. If that one fails
+                                                 the same way or is not answered,
+                                                 wait an hour. Do not loop.
     Quiet hours are a hard rule for placing a call. They never apply while a call is
     connected: call() then returns "already connected", whatever the time. Pass
     `override_quiet_hours=True` ONLY when the owner has said in this conversation that
@@ -953,7 +951,7 @@ _READING_EVENTS = """
     such as requested/ringing/busy/audio_failed/ended, elapsed_s, error),
     `log` the last `lines` daemon log lines (set_call_debug(True) adds
     py-tgcalls/Telethon DEBUG output and the audio-level events). A small
-    uptime_seconds right after a failed call is the daemon's self-restart.
+    uptime_seconds means the daemon restarted (a deploy or a crash).
     When the daemon cannot be reached it returns `{"daemon": "unreachable:
     <error>"}` and nothing else. Never blocks on the audio lock. `lines` is 1
     to 1000.

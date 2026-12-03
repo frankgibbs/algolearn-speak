@@ -40,9 +40,11 @@ never overlaps call audio.
 Single instance: the TCP bind is the guard (a second daemon gets EADDRINUSE),
 and compose's fixed container_name refuses a second container.
 
-A call that was answered but whose media connection failed makes the daemon
-exit 1 right after the caller has its reply, so compose's restart policy
-restarts it with fresh ntgcalls state.
+A call that was answered but whose media connection failed ends that call
+attempt only: the caller gets `answered but audio failed to connect: <error>`,
+the call is torn down (leave_call, phone.discardCall) and the daemon keeps
+running for the next call (2026-12-03; it used to exit 1 and wait out a full
+model reload under compose's restart policy).
 
 A native crash (SIGSEGV, SIGABRT, ...) in ntgcalls, torch or ctranslate2 dumps every
 Python thread's stack to stderr before the process dies with the signal (exit
@@ -1402,7 +1404,6 @@ class _Handler(socketserver.BaseRequestHandler):
         if op not in proto.LOCKED_OPS:
             self._send(peer, _error_reply(ValueError(f"unknown op {op!r}")))
             return
-        restart_reason: str | None = None
         t_started: float | None = None
         # validated above; the floor orders the queue by it; the probe lets a sign-off skip a departed client
         daemon.lock.acquire(op, peer, _speaker(req), lambda: _peer_left(self.request))
@@ -1422,16 +1423,10 @@ class _Handler(socketserver.BaseRequestHandler):
                 log.info("%s from %s: started", op, peer)
                 t_started = time.time()
                 reply = daemon.run_locked(op, req, lambda: _peer_left(self.request))
-                if op == proto.OP_CALL and reply.get("ok") and proto.is_audio_failure(reply["outcome"]):
-                    restart_reason = reply["outcome"]
-                    daemon.closing.set()   # before the release: no queued op reaches the link
-                    daemon.lock.close()    # and every queued op reaches its refusal at once
         finally:
             daemon.lock.release()
         if self._send(peer, reply) and t_started is not None:
             log.info("%s from %s: reply sent, %.2fs after started", op, peer, time.time() - t_started)
-        if restart_reason is not None:
-            daemon.request_restart(restart_reason)   # after the reply: the caller already has its answer
 
     def _send(self, peer: str, reply: dict) -> bool:
         """Send `reply`; True once a reply (it, or the error saying it could not be encoded) went out."""
@@ -1658,7 +1653,7 @@ class SpeakDaemon:
     def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls,
                  voiceprints: spk.VoiceprintStore, clips: spk.ReplyClips, mood_tagger: mood.Tagger, settings: dict,
                  debug: DebugControl,
-                 port: int = proto.DAEMON_PORT, on_restart: Callable[[str], None] | None = None,
+                 port: int = proto.DAEMON_PORT,
                  http_port: int = WHISPER_HTTP_PORT) -> None:
         self.link = link
         self.personas = personas
@@ -1668,9 +1663,8 @@ class SpeakDaemon:
                                     self.lock)
         self.port = port
         self.http_port = http_port
-        self.on_restart = on_restart   # main(): exit 1 so compose restarts the container
         self.debug = debug   # installed on the root logger by main()
-        self.closing = threading.Event()   # set on restart or stop: queued tool ops are refused
+        self.closing = threading.Event()   # set on stop: queued tool ops are refused
         self.started_at = time.monotonic()
         self._server: _TCPServer | None = None
         self._http: _WhisperHTTPServer | None = None
@@ -1819,12 +1813,6 @@ class SpeakDaemon:
             reply[proto.REPLY_PERSONA] = self.personas.block(project)
         return reply
 
-    def request_restart(self, reason: str) -> None:
-        if self.on_restart is None:
-            raise RuntimeError(f"daemon restart requested ({reason}) but no on_restart handler is set")
-        log.error("restarting the daemon (exit 1, compose's restart policy restarts it): %s", reason)
-        self.on_restart(reason)
-
     def stop(self) -> None:
         self.closing.set()
         self.lock.close()
@@ -1866,12 +1854,6 @@ def main() -> None:
     code = 0
     try:
         stop = threading.Event()
-        exit_code = [0]
-
-        def restart(_reason: str) -> None:
-            exit_code[0] = 1
-            stop.set()
-
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
         debug = DebugControl()
@@ -1904,12 +1886,10 @@ def main() -> None:
         clips = spk.ReplyClips.open(settings["SPEAK_REPLY_CLIPS_DIR"], settings["SPEAK_REPLY_CLIPS_MAX_MB"] * 1024 * 1024,
                                     settings["tz"])
         daemon = SpeakDaemon(link, engines, personas, missed, voiceprints, clips, mood.Tagger(mood_baseline, mood_turns),
-                             settings, debug,
-                             on_restart=restart)
+                             settings, debug)
         daemon.start()
         stop.wait()
         daemon.stop()
-        code = exit_code[0]
     except BaseException:
         log.exception("speak daemon failed")
         code = 1
