@@ -352,7 +352,7 @@ def _interrupted_result(reply: dict) -> str:
     15): the cut, what was not said, then his next words (or that he said nothing)."""
     i = reply[proto.REPLY_INTERRUPTION]
     held = reply[proto.REPLY_HELD_SECONDS]
-    during = f" during a {held:.0f}s hold" if held > 0 else ""
+    during = f" during a {held:.0f}s hold" if i["during"] == proto.DURING_HELD else ""
     heard = reply["text"] if "text" in reply else (
         "[he said nothing after interrupting; the call is up: listen() to hear him]")
     return f"[interrupted by the owner{during}; he has the turn]\n{_cut_lines(i)}{heard}{AUDIO_NOTE}"
@@ -751,7 +751,7 @@ _CALL_NOTE = """
 
     Write it as spoken prose: plain sentences, no markdown, no code. Returns the spoken duration.
 
-    speak() gives up the floor. Use it only for your sign-off, once the owner has said you may
+    speak() gives up the floor (except after "let me interrupt", below). Use it only for your sign-off, once the owner has said you may
     go do the work: one speak() that promises to come back on the call. Then do nothing more
     on the call: when no other request is queued as it ends, the daemon hangs up and the
     result's last line before the audio note is "[call ended: nobody else was waiting]";

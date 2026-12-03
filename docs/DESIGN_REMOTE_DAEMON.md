@@ -2153,8 +2153,10 @@ choices, not measured properties of the system:
   exact phrase alone after a pause would act; that is accepted, and stated in
   the tool descriptions.
 - **The interrupt.** `_speak` returns at once with the interruption
-  `{command: "interrupted", cut_index, sentence_count, cut_sentence,
-  unspoken}`, the expired hold's shape. When every sentence had already been
+  `{command: "interrupted", during, cut_index, sentence_count, cut_sentence,
+  unspoken}`, the expired hold's shape plus `during` ("playing" or "held",
+  where the phrase was heard; the client says "during a Ns hold" only for
+  "held"). When every sentence had already been
   sent, `cut_index` and `cut_sentence` are null and `unspoken` is "", and he
   still gets the turn.
 - **The listen after it.** converse listens with its own parameters; speak
@@ -2166,10 +2168,13 @@ choices, not measured properties of the system:
   session to listen() again.
 - **The floor.** After an interrupt the session keeps the floor and the call
   stays up, even for a speak (no yield, no sign-off hang-up): he has the
-  turn, and the session answers him with converse().
+  turn, and the session answers him with converse(). This holds when the op
+  fails after the interrupt too: a speak that raises then keeps the floor.
 - **Errors.** An op that fails after the interrupt (a call drop, a
   transcription failure) carries `the owner had interrupted, not spoken:
-  '<unspoken>'` in its error message.
+  "<unspoken>"` in its error message. The error keeps its kind (call ended,
+  value, timeout, runtime); any other error becomes a runtime error naming
+  its type.
 - **The result the session reads.**
   ```
   [interrupted by the owner; he has the turn]   (or "... during a 12s hold; ...")

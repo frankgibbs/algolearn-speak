@@ -832,7 +832,7 @@ class SpeakService:
                 return Spoken(seconds, held)
             cut = out.cut_tag if out.cut_tag is not None else segments.next_index()
             if out.command == proto.CMD_INTERRUPT:
-                return Spoken(seconds, held, self._interrupted(pieces, cut, "while speaking"))
+                return Spoken(seconds, held, self._interrupted(pieces, cut, proto.DURING_PLAYING))
             if cut is None:   # held after the last sentence had all been sent: nothing is left to say
                 log.info("hold after the whole speech had played; nothing to resume")
                 return Spoken(seconds, held)
@@ -847,16 +847,18 @@ class SpeakService:
                     "sentence_count": len(pieces), "cut_sentence": pieces[cut],
                     "unspoken": " ".join(pieces[cut:])})
             if got == proto.CMD_INTERRUPT:
-                return Spoken(seconds, held, self._interrupted(pieces, cut, "during a hold"))
+                return Spoken(seconds, held, self._interrupted(pieces, cut, proto.DURING_HELD))
             log.info("resumed after %.1fs on hold, at sentence %d of %d", held, cut + 1, len(pieces))
             start = cut
 
     @staticmethod
-    def _interrupted(pieces: list[str], cut: int | None, when: str) -> dict:
+    def _interrupted(pieces: list[str], cut: int | None, during: str) -> dict:
         """The "interrupted" interruption: what was not said, from the start of the sentence
-        the speech was cut in (`cut`, 0-based; None when every sentence had been sent)."""
-        log.info("interrupted %s at sentence %s of %d", when, None if cut is None else cut + 1, len(pieces))
-        return {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": None if cut is None else cut + 1,
+        the speech was cut in (`cut`, 0-based; None when every sentence had been sent), and
+        whether it came while the speech played or while it was held (`during`)."""
+        log.info("interrupted (%s) at sentence %s of %d", during, None if cut is None else cut + 1, len(pieces))
+        return {"command": proto.INTERRUPTION_INTERRUPTED, "during": during,
+                "cut_index": None if cut is None else cut + 1,
                 "sentence_count": len(pieces), "cut_sentence": None if cut is None else pieces[cut],
                 "unspoken": "" if cut is None else " ".join(pieces[cut:])}
 
@@ -881,9 +883,12 @@ class SpeakService:
             spoken = box.get("spoken")
             if spoken is None or not _was_interrupted(spoken):
                 raise
-            note = f"; the owner had interrupted, not spoken: {spoken.interruption['unspoken']!r}"
-            if isinstance(e, CallEndedError):
-                raise CallEndedError(f"{e}{note}") from e
+            note = f"; the owner had interrupted, not spoken: \"{spoken.interruption['unspoken']}\""
+            # The kinds the wire tells apart keep their class (CallEndedError, ValueError,
+            # TimeoutError, RuntimeError); any other error becomes a RuntimeError naming it.
+            for kind in (CallEndedError, ValueError, TimeoutError, RuntimeError):
+                if isinstance(e, kind):
+                    raise kind(f"{e}{note}") from e
             raise RuntimeError(f"{type(e).__name__}: {e}{note}") from e
 
     def _interrupt_reply(self, spoken: Spoken, heard: str | None, reply: dict) -> dict:
@@ -1096,7 +1101,9 @@ class SpeakService:
         except CallEndedError:
             raise
         except BaseException:
-            self.lock.yield_floor(sess.speaker, FLOOR_SPEAK)
+            if "spoken" not in box or not _was_interrupted(box["spoken"]):
+                self.lock.yield_floor(sess.speaker, FLOOR_SPEAK)
+            # else: he had the turn (section 15); the floor stays so this session answers him
             raise
         spoken = box["spoken"]
         reply = {"seconds": round(spoken.seconds, 3)}

@@ -148,7 +148,9 @@ OPENER_MIN_SECONDS = 6.0     # 2 s failed, 6 s worked (2026-10-09). The one defi
 # Holding Angie by spoken command (docs/DESIGN_INTERRUPT.md, Release 2). A speak/converse
 # reply always carries REPLY_HELD_SECONDS; after a hold expiry it also carries
 # REPLY_INTERRUPTION = {"command": INTERRUPTION_HOLD_EXPIRED, "cut_index" (1-based),
-# "sentence_count", "cut_sentence", "unspoken" (from the start of the cut sentence)}.
+# "sentence_count", "cut_sentence", "unspoken" (from the start of the cut sentence)}, and
+# after "let me interrupt" (docs/DESIGN_REMOTE_DAEMON.md section 15) one with command
+# INTERRUPTION_INTERRUPTED and "during" (DURING_PLAYING or DURING_HELD).
 # Owner decision 2026-10-16: a hold that reaches HOLD_MAX_SECONDS (the holds of one op added
 # up) ends the call. The client's speak/converse budgets include it.
 HOLD_MAX_SECONDS = 300.0
@@ -168,6 +170,7 @@ CMD_INTERRUPT = "interrupt"
 ACCEPT_PLAYING = frozenset({CMD_HOLD, CMD_INTERRUPT})   # the commands a watch acts on while the speech plays
 ACCEPT_HELD = frozenset({CMD_RESUME, CMD_INTERRUPT})    # ... and while it is held
 INTERRUPTION_HOLD_EXPIRED, INTERRUPTION_INTERRUPTED = "hold_expired", "interrupted"
+DURING_PLAYING, DURING_HELD = "playing", "held"   # where "let me interrupt" was heard
 # The listen after an interrupt in speak and enrol_voice, which carry no listen parameters: listen's
 # own defaults (the client's listen/converse defaults are these too).
 LISTEN_MAX_SECONDS, LISTEN_SILENCE_SECONDS, LISTEN_START_TIMEOUT_SECONDS = 120.0, 2.0, 45.0

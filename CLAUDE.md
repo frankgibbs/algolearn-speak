@@ -110,6 +110,20 @@ been run.
   request, and the call is **not** hung up: it stays connected. The client
   closes its socket on cancellation (`_run`); the daemon polls for EOF while
   held (`watch_for(client_left=...)`).
+- The greeting, the cues and `listen` cannot be held.
+- Wire: the `speak`/`converse` replies gain `held_seconds` (always) and
+  `interruption` (`{command: "hold_expired", cut_index, sentence_count,
+  cut_sentence, unspoken}` after an expiry, when the `converse` reply has no
+  `text`; `command: "interrupted"` after "let me interrupt", below).
+- Events (`call_debug`): `watch_candidate` (`mode`, `length_ms`,
+  `leading_silence_ms`, `result`, `reason` or `transcribe_ms`, `matched`,
+  `acted`; `text` only with debug on), `playback_cut` (`command`,
+  `played_ms`, `dropped_ms`, `command_latency_ms`), `hold_start`, `hold_end`
+  (`how`: `resume`/`expired`/`call_ended`/`client_left`, or `error` with
+  `error` when classifying a candidate raised; `held_s`),
+  `hold_expire_hangup_failed`, `first_incoming_frame` (`during`: `listen` or
+  `watch`, whichever saw the first frame of the call), and `cut` in
+  `speech_stream_done`.
 
 ## Let me interrupt (docs/DESIGN_REMOTE_DAEMON.md section 15)
 
@@ -123,27 +137,14 @@ DECISION (Frank, 2026-12-02, about 19:00 PT).
   cut_sentence, unspoken}` (`cut_index`/`cut_sentence` null and `unspoken`
   "" when every sentence had been sent). No "text" when he said nothing
   within the start timeout.
-- The client shows `[interrupted by the owner; he has the turn]` (or `...
-  during a Ns hold; ...`), the cut lines in the expired-hold style, then his
+- `interruption` also has `during`: "playing" or "held". The client shows
+  `[interrupted by the owner; he has the turn]` (or `... during a Ns hold;
+  ...` when `during` is "held"), the cut lines in the expired-hold style, then his
   labelled words.
-- The floor stays with the session, a speak included: no yield, no sign-off
-  hang-up. The call stays up. enrol_voice enrols nothing.
+- The floor stays with the session, a speak included (even one that fails
+  after the interrupt): no yield, no sign-off hang-up. The call stays up. enrol_voice enrols nothing.
 - An error after the interrupt carries `the owner had interrupted, not
-  spoken: '<unspoken>'` in its message (`_keep_unspoken`).
-- The greeting, the cues and `listen` cannot be held.
-- Wire: the `speak`/`converse` replies gain `held_seconds` (always) and
-  `interruption` (`{command: "hold_expired", cut_index, sentence_count,
-  cut_sentence, unspoken}`, only after an expiry; the `converse` reply then
-  has no `text`).
-- Events (`call_debug`): `watch_candidate` (`mode`, `length_ms`,
-  `leading_silence_ms`, `result`, `reason` or `transcribe_ms`, `matched`,
-  `acted`; `text` only with debug on), `playback_cut` (`command`,
-  `played_ms`, `dropped_ms`, `command_latency_ms`), `hold_start`, `hold_end`
-  (`how`: `resume`/`expired`/`call_ended`/`client_left`, or `error` with
-  `error` when classifying a candidate raised; `held_s`),
-  `hold_expire_hangup_failed`, `first_incoming_frame` (`during`: `listen` or
-  `watch`, whichever saw the first frame of the call), and `cut` in
-  `speech_stream_done`.
+  spoken: "<unspoken>"` in its message and keeps its kind (`_keep_unspoken`).
 
 ## Switch of session (owner decisions 2026-10-20)
 

@@ -769,8 +769,9 @@ class TestInterrupt(HoldServiceCase):
         result = self.svc.converse(self.sess, self.TEXT, 30, 1.5, 20, NEVER_LEFT)
         self.assertEqual(result, {
             "text": HEARD, proto.REPLY_HELD_SECONDS: 0.0,
-            proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": 2,
-                                       "sentence_count": 3, "cut_sentence": "Two.", "unspoken": "Two. Three."}})
+            proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "during": proto.DURING_PLAYING,
+                                       "cut_index": 2, "sentence_count": 3, "cut_sentence": "Two.",
+                                       "unspoken": "Two. Three."}})
         self.assertEqual(self.plays(), [[0, 1]])               # nothing more is played
         self.assertNotIn("watch_for", [e[0] for e in self.log])
         self.assertIn(("record", 30, 1.5, 20), self.log)        # converse's own listen parameters
@@ -782,6 +783,7 @@ class TestInterrupt(HoldServiceCase):
         self.link.holds = [(12.0, proto.CMD_INTERRUPT)]
         result = self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
         self.assertEqual(result[proto.REPLY_HELD_SECONDS], 12.0)
+        self.assertEqual(result[proto.REPLY_INTERRUPTION]["during"], proto.DURING_HELD)
         self.assertEqual(result[proto.REPLY_INTERRUPTION]["unspoken"], self.TEXT)
         self.assertEqual(result[proto.REPLY_INTERRUPTION]["cut_index"], 1)
         self.assertEqual(result["text"], HEARD)
@@ -792,7 +794,8 @@ class TestInterrupt(HoldServiceCase):
         self.link.cuts = [(3, True, proto.CMD_INTERRUPT)]
         result = self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
         self.assertEqual(result[proto.REPLY_INTERRUPTION],
-                         {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": None, "sentence_count": 3,
+                         {"command": proto.INTERRUPTION_INTERRUPTED, "during": proto.DURING_PLAYING,
+                          "cut_index": None, "sentence_count": 3,
                           "cut_sentence": None, "unspoken": ""})
         self.assertEqual(result["text"], HEARD)
 
@@ -829,15 +832,38 @@ class TestInterrupt(HoldServiceCase):
     def test_an_error_after_an_interrupt_carries_the_unspoken_text(self):
         self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
         self.link.records_fail = [OSError("mic gone")]
-        with self.assertRaisesRegex(RuntimeError, "OSError: mic gone; the owner had interrupted, "
-                                                  "not spoken: 'Two. Three.'"):
+        with self.assertRaisesRegex(RuntimeError, 'OSError: mic gone; the owner had interrupted, '
+                                                  'not spoken: "Two. Three."'):
             self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
+
+    def test_an_error_after_an_interrupt_keeps_its_kind(self):
+        for err, kind in ((ValueError("bad"), ValueError), (TimeoutError("late"), TimeoutError),
+                          (RuntimeError("no text"), RuntimeError)):
+            self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
+            self.link.records_fail = [err]
+            with self.assertRaises(kind) as cm:
+                self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
+            self.assertEqual(str(cm.exception), f'{err}; the owner had interrupted, not spoken: "Two. Three."')
+
+    def test_a_speak_that_fails_after_an_interrupt_keeps_the_floor(self):
+        self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
+        self.link.records_fail = [OSError("mic gone")]
+        with self.assertRaisesRegex(RuntimeError, "not spoken"):
+            self.svc.speak(self.sess, self.TEXT, NEVER_LEFT)
+        self.assertEqual(self.floor_releases(), [])
+        self.assertEqual(self.link.hung_up, 0)
+
+    def test_a_speak_that_fails_without_an_interrupt_still_gives_up_the_floor(self):
+        self.link.play_watched = mock.Mock(side_effect=RuntimeError("whisper failed"))
+        with self.assertRaisesRegex(RuntimeError, "whisper failed"):
+            self.svc.speak(self.sess, self.TEXT, NEVER_LEFT)
+        self.assertEqual(len(self.floor_releases()), 1)
 
     def test_a_call_drop_after_an_interrupt_stays_call_ended(self):
         self.sess.expect("x")
         self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
         self.link.records_fail = [tg.CallEnded("the Telegram call ended during the recording")]
-        with self.assertRaisesRegex(d.CallEndedError, "not spoken: 'Two. Three.'"):
+        with self.assertRaisesRegex(d.CallEndedError, 'not spoken: "Two. Three."'):
             self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
 
     def test_an_error_without_an_interrupt_is_unchanged(self):
@@ -1008,7 +1034,8 @@ class TestClient(unittest.TestCase):
         self.assertEqual(client._converse_result(converse), expected)
 
     INTERRUPTED = {"ok": True, "seconds": 3.2, proto.REPLY_HELD_SECONDS: 0.0, "text": "[speaker: Frank]\nwait",
-                   proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": 3,
+                   proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "during": proto.DURING_PLAYING,
+                                              "cut_index": 3,
                                               "sentence_count": 5, "cut_sentence": "Third.",
                                               "unspoken": "Third. Fourth. Fifth."}}
 
@@ -1023,7 +1050,8 @@ class TestClient(unittest.TestCase):
 
     def test_interrupted_during_a_hold_with_nothing_said_and_nothing_unsaid(self):
         reply = {**self.INTERRUPTED, proto.REPLY_HELD_SECONDS: 12.4,
-                 proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": None,
+                 proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "during": proto.DURING_HELD,
+                                            "cut_index": None,
                                             "sentence_count": 5, "cut_sentence": None, "unspoken": ""}}
         del reply["text"]
         self.assertEqual(client._converse_result(reply),
@@ -1031,6 +1059,10 @@ class TestClient(unittest.TestCase):
                          'nothing was left unsaid: every sentence had been spoken\n'
                          '[he said nothing after interrupting; the call is up: listen() to hear him]'
                          + proto.AUDIO_NOTE)
+
+    def test_held_then_resumed_then_interrupted_does_not_say_during_a_hold(self):
+        reply = {**self.INTERRUPTED, proto.REPLY_HELD_SECONDS: 12.0}   # during "playing"
+        self.assertTrue(client._converse_result(reply).startswith("[interrupted by the owner; he has the turn]\n"))
 
     def test_the_speak_budget_covers_the_listen_after_an_interrupt(self):
         self.assertEqual(client._interrupt_listen_budget(),
