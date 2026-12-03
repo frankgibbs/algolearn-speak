@@ -57,7 +57,11 @@ section 12): `[speaker: Frank]`, `[speaker: not Frank]`, `[speaker: mixed]`
 (then one line per speaker, "Frank: " / "not Frank: " / "unverified: ") or `[speaker:
 unverified (<why>)]` (no voiceprint, too little speech, a model error; never
 Frank by default). Other voices are returned, never dropped; only Frank's
-voice gives instructions. The daemon's status op reply (not the `status` tool)
+voice gives instructions. The next line is the mood line (owner decision
+2026-12-02, design section 13.3), e.g. `[mood: tired (arousal -1.3, valence
+-0.4)]` or `[mood: too short]`: his tone read from his voice against his
+baseline (`SPEAK_MOOD_BASELINE_FILE`, written by `scripts/calibrate_mood.py`),
+display only; a per-reply scoring failure drops the line and logs a warning. The daemon's status op reply (not the `status` tool)
 carries the enrolment (`voiceprint`).
 
 Every `speak`/`listen`/`converse` result, and an answered `call`, ends with

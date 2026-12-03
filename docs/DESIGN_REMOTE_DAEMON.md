@@ -1454,10 +1454,9 @@ existing WavLM features.**
   map onto those, and the scores can be read against his own baseline.
 - Model: `audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim`, loaded with
   `transformers` (already in uv.lock). It runs fp32 on GPU0 in the daemon, next
-  to the speaker model. No new container. Unverified, read before build: its
-  output order, its 16 kHz input expectation, its pinned revision, its licence
-  (believed CC-BY-NC-SA-4.0, which covers this personal, non-commercial use) and
-  its VRAM (estimated about 1.3 GB at fp32, inside GPU0's free 6.8 GB).
+  to the speaker model. No new container. Its output order, input rate,
+  revision and licence are recorded as verified facts in 13.6; its VRAM on
+  GPU0 is measured at deploy (13.6).
 
 **Decision: scores are read against Frank's own baseline.** People's neutral
 voices differ, so a raw score means little.
@@ -1658,6 +1657,71 @@ try Qwen3-TTS only if IndexTTS2 is too slow.
 Every downloaded model is copied into the NAS archive
 (`comfyui-archive/audio_tts/` or `comfyui-archive/audio_ser/`), so a rebuild
 restores it from the NAS and does not download it again.
+
+### 13.6 Owner decisions and release 1 record
+
+**DECISIONS (Frank, 2026-12-02, call ~16:30 PT).** These are decisions, not
+measured properties of the system.
+- Release 1, the input mood tag (13.3), ships now: the dimensional model in the
+  daemon on GPU0, scores read against his baseline from the kept reply clips,
+  and a `[mood: ...]` line under `[speaker: ...]`, display only.
+- The model's non-commercial licence (CC-BY-NC-SA-4.0) is accepted: this is
+  personal use.
+- Output engine: IndexTTS2 is tried first (recorded in 13.4, with its measured
+  speed). A Qwen3-TTS bake-off runs only if IndexTTS2 is too slow for calls.
+  Chatterbox is dropped from the 13.4 candidates.
+- Still open, decided after the speed check: bf16 for the TTS engine, and
+  whether it replaces Kokoro.
+- A per-reply mood failure drops the line and logs a warning (degrade the
+  decoration, not the display). A model load failure, or a missing or invalid
+  baseline file, stops the daemon.
+
+**Verified facts (release 1 build, 2026-12-02).**
+- Model `audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim`, pinned to
+  revision `6eba34a2485ea31cb03600241787c3a5edab8626`; licence in the model card
+  CC-BY-NC-SA-4.0. `config.json` `id2label` gives the output order arousal,
+  dominance, valence. The feature extractor is 16 kHz with `do_normalize` true,
+  which matches the 16 kHz capture. Weights are fp32 (661 MB safetensors, 12
+  layers). The model card's custom `EmotionModel` (wav2vec2, mean pooling over
+  time, tanh regression head) loads with no missing or unexpected keys, and
+  scores silence at 0.546 / 0.606 / 0.404 (arousal, dominance, valence), as the
+  card shows.
+- The NAS archive held no SER model. The model was downloaded once and copied to
+  `/share/models/comfyui-archive/audio_ser/wav2vec2-large-robust-12-ft-emotion-msp-dim/`
+  with `MANIFEST.md5` (all files md5-verified on the QNAP) and `SOURCE.txt`.
+  The daemon downloads it into the `speak_models` volume (the HF cache) on
+  its first start, as it does the speaker model.
+- Calibration (`scripts/calibrate_mood.py`, CPU, on a copy of the 218 files in
+  `SPEAK_REPLY_CLIPS_DIR`): 31 clips labelled Frank with at least 1.0 s of
+  speech.
+
+  | Dimension | Median | Spread (1.4826 x MAD) |
+  |---|---|---|
+  | arousal | 0.5448 | 0.0522 |
+  | valence | 0.4864 | 0.1238 |
+  | dominance | 0.5762 | 0.0417 |
+
+  Shares of the 31 clips: neutral 58.1%, tired 22.6%, amused 12.9%, calm 6.5%,
+  the rest 0. No label other than neutral or calm is over 25%, so the 13.3
+  thresholds stand unchanged.
+
+**Builder decisions (release 1).**
+- The scored span is the one a reply clip keeps: from the later of the 0.5 s
+  pre-roll and the first worded Whisper segment, to the end of the last. Speech
+  is the sum of the worded segments; under 1.0 s gives `[mood: too short]`.
+- Speech longer than 10 s is split into k equal windows of at most 10 s, scored
+  as one batch, and the outputs averaged. This bounds the attention cost of a
+  long reply.
+- The baseline is `SPEAK_MOOD_BASELINE_FILE` (`/var/lib/speak/mood_baseline.json`
+  in speak_state), a required setting. The file carries a version, the model and
+  its revision; a file for another model or revision, under 20 clips, or with a
+  spread under 0.001 is refused. The calibration script refuses to overwrite a
+  file and exits 2 without writing when a label passes the 25% share.
+- Installing the baseline follows the voiceprint precedent: `docker cp` into the
+  volume while no call is connected; the daemon reads it at start.
+- `Engines.load` times 20 passes on 2 to 30 s of audio after warming, and logs
+  p50, p95 and max with GPU memory allocated and reserved. Live per-reply timing
+  is `mood_ms` in each `LABEL_EVENT` record (`call_debug`).
 
 ## 14. Where a call turn's time goes (measured 2026-12-02)
 

@@ -25,7 +25,7 @@ import speak_server as client  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
 from test_floor import A, B, FloorServiceCase  # noqa: E402
-from test_hold import NEVER_LEFT, SETTINGS, FakeEngines, temp_missed, temp_personas, temp_clips, temp_voiceprints  # noqa: E402
+from test_hold import NEVER_LEFT, SETTINGS, FakeEngines, temp_missed, temp_personas, temp_clips, temp_mood_baseline, temp_voiceprints  # noqa: E402
 from test_speak_telegram import CALLER, LinkCase, events_named  # noqa: E402
 
 TZ = zoneinfo.ZoneInfo("America/Los_Angeles")
@@ -208,7 +208,7 @@ class TestServedList(unittest.TestCase):
     def setUp(self):
         self.missed = temp_missed()
         self.missed.record(CALLER, tg.BUSY)
-        self.daemon = d.SpeakDaemon(NoCallLink(), FakeEngines([]), temp_personas(), self.missed, temp_voiceprints(), temp_clips(), SETTINGS,
+        self.daemon = d.SpeakDaemon(NoCallLink(), FakeEngines([]), temp_personas(), self.missed, temp_voiceprints(), temp_clips(), temp_mood_baseline(), SETTINGS,
                                     d.DebugControl(), port=0, http_port=0)
         self.daemon.start()
         self.addCleanup(self.daemon.stop)

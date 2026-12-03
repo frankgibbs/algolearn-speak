@@ -748,9 +748,11 @@ class ReplyClips:
         return sum(size for _name, size in self._index)
 
     def save(self, audio: np.ndarray, segments: Sequence[Segment], *, skip_seconds: float, call: str, label: str,
-             authenticated: bool, verified: bool, checks: Sequence[dict], text: str) -> dict | None:
+             authenticated: bool, verified: bool, checks: Sequence[dict], text: str,
+             mood: dict | None = None) -> dict | None:
         """Keep one reply. None when Whisper found no words after `skip_seconds` (nothing to
-        keep). Raises on a clip bigger than the cap (nothing written), on a failed write (no
+        keep). `mood` (the input mood fields, design 13.3) is written into the sidecar as given.
+        Raises on a clip bigger than the cap (nothing written), on a failed write (no
         partial pair left) and on a failed prune (the clip is kept and still counted)."""
         seconds = len(audio) / RATE
         spans = [(max(skip_seconds, s.start), min(seconds, s.end), s.text) for s in segments if s.text.strip()]
@@ -769,6 +771,8 @@ class ReplyClips:
                    "text": text, "seconds": round(len(clip) / RATE, 3), "rate": RATE,
                    "segments": [{"start": round(a - start, 3), "end": round(b - start, 3), "text": t}
                                 for a, b, t in spans]}
+        if mood is not None:
+            sidecar.update(mood)
         pcm = (np.clip(clip, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
         wav_path, json_path = self._paths(name)
         try:

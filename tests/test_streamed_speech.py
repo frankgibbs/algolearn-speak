@@ -16,7 +16,7 @@ import numpy as np
 import speak_engines as eng
 import speak_telegram as tg
 import speak_telegram_daemon as d
-from test_hold import FAKE_VOICE, HEARD, locked_service
+from test_hold import FAKE_VOICE, HEARD, MOOD_MEDIAN, locked_service
 
 RATE = eng.TTS_RATE
 
@@ -63,6 +63,9 @@ class FakeEngines:
 
     def embed(self, audio: np.ndarray) -> np.ndarray:
         return FAKE_VOICE
+
+    def mood_scores(self, audio: np.ndarray) -> dict[str, float]:
+        return dict(MOOD_MEDIAN)
 
 
 class FakeLink:
@@ -280,7 +283,7 @@ class ListenCues(ServiceCase):
 
     def test_a_drop_right_after_the_capture_still_reports_the_words(self):
         self.link.drop_after_record = True
-        with self.assertRaisesRegex(d.CallEndedError, "transcript before the drop: '\\[speaker: Frank\\]\\\\nhi Angie'"):
+        with self.assertRaisesRegex(d.CallEndedError, "transcript before the drop: '\\[speaker: Frank\\]\\\\n\\[mood: neutral .*\\]\\\\nhi Angie'"):
             self.svc.listen(self.sess, 120, 2.0, 45)
         self.assertEqual(self.log, [("record", EAR_OPEN), ("transcribe",), ("play", CHIME)])
 

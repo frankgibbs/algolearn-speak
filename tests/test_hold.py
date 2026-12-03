@@ -31,6 +31,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)   # the link test harness
 
 import speak_engines as eng  # noqa: E402
+import speak_mood as mood  # noqa: E402
 import speak_personas as sp  # noqa: E402
 import speak_protocol as proto  # noqa: E402
 import speak_server as client  # noqa: E402
@@ -374,7 +375,10 @@ def temp_missed() -> d.MissedCalls:
 # The fakes' speaker embedding, and the voiceprint temp_voiceprints enrols from it: every capture
 # a FakeEngines hears is the owner's voice, so a listen returns HEARD.
 FAKE_VOICE = np.full(spk.EMBEDDING_DIM, 1 / np.sqrt(spk.EMBEDDING_DIM), dtype=np.float32)
-HEARD = "[speaker: Frank]\nhi Angie"
+# The fakes' mood scores are the test baseline's medians: every reply of a second or more reads neutral.
+MOOD_MEDIAN = {"arousal": 0.55, "valence": 0.49, "dominance": 0.58}
+MOOD_LINE = "[mood: neutral (arousal +0.0, valence +0.0)]"
+HEARD = f"[speaker: Frank]\n{MOOD_LINE}\nhi Angie"
 
 
 def temp_voiceprints(enrolled: bool = True) -> spk.VoiceprintStore:
@@ -395,6 +399,11 @@ def temp_clips() -> spk.ReplyClips:
     store = spk.ReplyClips.open(tmp, spk.CLIP_MIN_MAX_BYTES, zoneinfo.ZoneInfo("America/Los_Angeles"))
     weakref.finalize(store, shutil.rmtree, tmp, True)
     return store
+
+
+def temp_mood_baseline() -> mood.Baseline:
+    """A mood baseline centred on MOOD_MEDIAN, spread 0.05 on every dimension."""
+    return mood.Baseline(dict(MOOD_MEDIAN), {k: 0.05 for k in mood.DIMENSIONS}, mood.BASELINE_MIN_CLIPS, "test")
 
 
 def temp_personas(record_event=lambda event, **fields: None) -> sp.PersonaStore:
@@ -444,6 +453,9 @@ class FakeEngines:
 
     def embed(self, audio: np.ndarray) -> np.ndarray:
         return FAKE_VOICE
+
+    def mood_scores(self, audio: np.ndarray) -> dict[str, float]:
+        return {"arousal": MOOD_MEDIAN["arousal"], "dominance": MOOD_MEDIAN["dominance"], "valence": MOOD_MEDIAN["valence"]}
 
 
 class ScriptedLink:
@@ -551,7 +563,7 @@ for _name in ("speak", "listen", "converse", "call", "hang_up", "enrol_voice"):
 def locked_service(link, engines, settings: dict, record_event, personas: sp.PersonaStore | None = None) -> LockedService:
     """`personas` defaults to a fresh store whose events are not recorded (the link's event
     list stays the service's own)."""
-    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(),
+    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood_baseline(),
                          settings, ServiceLock(record_event))
 
 
@@ -745,7 +757,8 @@ class TestPhraseSettings(unittest.TestCase):
                "SPEAK_MISSED_CALLS_FILE": "/var/lib/speak/missed_calls.json",
                "SPEAK_VOICEPRINT_FILE": "/var/lib/speak/voiceprint.json",
                "SPEAK_PULSE_TARGET": "proxmox01.home.arpa:6743",
-               "SPEAK_REPLY_CLIPS_DIR": "/var/lib/speak/replies", "SPEAK_REPLY_CLIPS_MAX_MB": "500"}
+               "SPEAK_REPLY_CLIPS_DIR": "/var/lib/speak/replies", "SPEAK_REPLY_CLIPS_MAX_MB": "500",
+               "SPEAK_MOOD_BASELINE_FILE": "/var/lib/speak/mood_baseline.json"}
         with mock.patch.dict(os.environ, env):
             self.assertEqual(d.load_settings()["phrases"], {"hold on": proto.CMD_HOLD, "continue": proto.CMD_RESUME})
         env.pop("SPEAK_HOLD_PHRASE")
@@ -1052,7 +1065,7 @@ class TestCallAuthentication(HoldServiceCase):
         self.assertEqual([c["score"] for c in events[0]["checks"]], [0.921, 0.932, 0.928, 0.894])
         for i in (1, 2, 3, 4, 6):
             self.assertTrue(texts[i].startswith("[speaker: Frank]\n"), texts[i])
-        self.assertEqual(texts[5], "[speaker: mixed]\nFrank: s0. s1. s2.\nnot Frank: s3.")
+        self.assertEqual(texts[5], f"[speaker: mixed]\n{MOOD_LINE}\nFrank: s0. s1. s2.\nnot Frank: s3.")
         # The grey-zone replies were scored on the authenticated call; the short ones were not.
         self.assertEqual([[c["score"] for c in f["checks"]] for f in events[2:]],
                          [[0.946], [0.921], [], [0.953, 0.905, 0.866, 0.858, 0.785], []])

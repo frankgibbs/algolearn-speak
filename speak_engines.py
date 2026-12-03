@@ -30,6 +30,7 @@ from typing import Any
 
 import numpy as np
 
+import speak_mood
 from speak_speakers import EMBEDDING_DIM
 
 log = logging.getLogger("speak.engines")
@@ -45,6 +46,8 @@ WHISPER_DEVICE = "cuda"        # also reported by the daemon's GET /health (port
 # revision because speak_speakers.ACCEPT and ENROL_WINDOW_MIN_SCORE were calibrated on it (scripts/calibrate_speaker.py).
 SPEAKER_MODEL = "microsoft/wavlm-base-plus-sv"
 SPEAKER_REVISION = "feb593a6c23c1cc3d9510425c29b0a14d2b07b1e"
+# Audio lengths (s) the mood model is timed on at load: replies of 2 to 30 s, 20 passes.
+MOOD_TIMING_SECONDS = (2, 3, 3, 4, 4, 5, 5, 5, 6, 6, 7, 8, 9, 10, 12, 15, 18, 20, 25, 30)
 BLEND_CACHE_SIZE = 64          # voice blends kept (docs/DESIGN_PERSONAS.md 4.5)
 # The English voices of hexgrad/Kokoro-82M (ids starting af_, am_, bf_, bm_; owner decision 14),
 # the full set the daemon must load (owner decision 2026-10-22): load_voices fetches exactly
@@ -151,6 +154,7 @@ class Engines:
         self._kokoro = None
         self._whisper = None
         self._speaker: SpeakerEmbedder | None = None
+        self._mood: speak_mood.MoodModel | None = None
 
     @property
     def voices(self) -> list[str]:
@@ -188,9 +192,27 @@ class Engines:
         self.transcribe_timed(np.zeros(STT_RATE, dtype=np.float32))   # the word-timing path listen uses
         self._speaker = SpeakerEmbedder("cuda")
         self.embed(np.zeros(STT_RATE, dtype=np.float32))
-        log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s, speaker=%s, on %s)",
+        # The input mood model (design 13.3): fp32 on GPU0 beside the speaker model. A load
+        # failure stops the daemon. Warmed, then timed on MOOD_TIMING_SECONDS of audio so the
+        # log shows the per-reply cost on this GPU (the release target is p95 <= 100 ms).
+        self._mood = speak_mood.MoodModel("cuda")
+        rng = np.random.default_rng(0)
+        for seconds in (3, 10):
+            self.mood_scores((0.05 * rng.standard_normal(seconds * STT_RATE)).astype(np.float32))
+        timings = []
+        for seconds in MOOD_TIMING_SECONDS:
+            audio = (0.05 * rng.standard_normal(seconds * STT_RATE)).astype(np.float32)
+            t1 = time.perf_counter()
+            self.mood_scores(audio)
+            timings.append((time.perf_counter() - t1) * 1000)
+        log.info("mood model %s@%s: %d timed passes of %s s, p50 %.0f ms, p95 %.0f ms, max %.0f ms; "
+                 "GPU memory allocated %.0f MiB, reserved %.0f MiB",
+                 speak_mood.MOOD_MODEL, speak_mood.MOOD_REVISION[:8], len(timings), MOOD_TIMING_SECONDS,
+                 np.percentile(timings, 50), np.percentile(timings, 95), max(timings),
+                 torch.cuda.memory_allocated(0) / 2**20, torch.cuda.memory_reserved(0) / 2**20)
+        log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s, speaker=%s, mood=%s, on %s)",
                  time.time() - t0, self.kokoro_model, len(self.packs), default_voice, self.whisper_model,
-                 WHISPER_COMPUTE_TYPE, SPEAKER_MODEL, torch.cuda.get_device_name(0))
+                 WHISPER_COMPUTE_TYPE, SPEAKER_MODEL, speak_mood.MOOD_MODEL, torch.cuda.get_device_name(0))
 
     def load_voices(self, default_voice: str) -> None:
         """Fetch the ENGLISH_VOICES packs of the Kokoro repo (snapshot_download into the HF
@@ -304,3 +326,9 @@ class Engines:
         if self._speaker is None:
             raise RuntimeError("the speaker model is not loaded")
         return self._speaker.embed(audio)
+
+    def mood_scores(self, audio: np.ndarray) -> dict[str, float]:
+        """16 kHz mono float32 speech -> the mood model's raw arousal, dominance and valence (speak_mood.MoodModel)."""
+        if self._mood is None:
+            raise RuntimeError("the mood model is not loaded")
+        return self._mood.score(audio)

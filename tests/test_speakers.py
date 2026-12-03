@@ -30,7 +30,7 @@ import speak_speakers as spk  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 from test_floor import FloorServiceCase  # noqa: E402
-from test_hold import FAKE_VOICE, HEARD, NEVER_LEFT, temp_clips, temp_voiceprints  # noqa: E402
+from test_hold import FAKE_VOICE, HEARD, MOOD_LINE, NEVER_LEFT, temp_clips, temp_voiceprints  # noqa: E402
 
 TZ = zoneinfo.ZoneInfo("America/Los_Angeles")
 RATE = spk.RATE
@@ -847,14 +847,14 @@ class TestServiceLabels(FloorServiceCase):
 
     def test_another_voice_is_returned_labelled(self):
         self.engines.embed = lambda audio: -FAKE_VOICE
-        self.assertEqual(self.svc.listen(self.req(), 120, 2.0, 45)["text"], "[speaker: not Frank]\nhi Angie")
+        self.assertEqual(self.svc.listen(self.req(), 120, 2.0, 45)["text"], f"[speaker: not Frank]\n{MOOD_LINE}\nhi Angie")
 
     def test_no_voiceprint_is_unverified(self):
         with self.assertLogs("speak.speakers", "WARNING"):
             self.svc.voiceprints = temp_voiceprints(enrolled=False)
         self.assertEqual(self.svc.listen(self.req(), 120, 2.0, 45)["text"],
                          "[speaker: unverified (no voiceprint enrolled yet; learning his voice from calls: "
-                         "0s of one voice from 0 call(s) so far)]\nhi Angie")
+                         f"0s of one voice from 0 call(s) so far)]\n{MOOD_LINE}\nhi Angie")
 
 
 class TestServiceEnrol(FloorServiceCase):

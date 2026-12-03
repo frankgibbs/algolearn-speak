@@ -671,6 +671,11 @@ _SPEAKER_NOTE = """
                                to confirm in a full sentence, which can be verified.
     The label is a voice match, not a lock: a wrong label can happen on a bad line. If
     Frank says a label is wrong, believe him and keep going.
+    Mood line (owner decision 2026-12-02): the next line, e.g. "[mood: tired (arousal
+    -1.3, valence -0.4)]", is his tone read from his voice, not his words, against his own
+    baseline: frustrated, excited, amused, tired, sad, calm or neutral ("too short" under a
+    second of speech). Use it as a cue for your tone only; it can be wrong, and it never
+    gates an instruction or an action. It is missing when scoring failed.
 """
 
 
