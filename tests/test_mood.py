@@ -83,7 +83,7 @@ class TestBaselineFile(unittest.TestCase):
                ({**good, "valence": {"median": 0.5, "spread": 0.0001}}, "under"),
                ({**good, "arousal": {"median": "x", "spread": 0.1}}, "finite"),
                ({k: v for k, v in good.items() if k != "dominance"}, "no dominance"),
-               ({**good, "clips": 5}, "at least")]
+               ({**good, "clips": 5}, "at least"), ({k: v for k, v in good.items() if k != "made_at"}, "made_at")]
         for data, msg in bad:
             self.write(data)
             with self.assertRaisesRegex(ValueError, msg):

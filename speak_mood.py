@@ -182,7 +182,9 @@ class Baseline:
             median[k], spread[k] = float(m), float(s)
         if not isinstance(data.get("clips"), int) or data["clips"] < BASELINE_MIN_CLIPS:
             raise ValueError(f"{path}: clips is {data.get('clips')!r}; at least {BASELINE_MIN_CLIPS} are needed")
-        return cls(median, spread, data["clips"], str(data.get("made_at")))
+        if not isinstance(data.get("made_at"), str) or not data["made_at"]:
+            raise ValueError(f"{path}: no made_at")
+        return cls(median, spread, data["clips"], data["made_at"])
 
     def save(self, path: str) -> None:
         """Writes the file; refuses one that exists (nothing is overwritten)."""
@@ -254,7 +256,13 @@ class MoodModel:
             raise ValueError(f"mood needs mono audio of at least {MIN_SPEECH_SECONDS}s, got shape {audio.shape}")
         batch = windows(audio.astype(np.float32))
         inputs = self._extractor(list(batch), sampling_rate=RATE, return_tensors="pt")
-        with self._lock, self._torch.inference_mode():
+        # cuDNN TF32 off for this forward pass only: the GPU then computes in true fp32, as the
+        # CPU calibration did (the baseline spreads are ~0.05, so a TF32 offset would shift z).
+        # cudnn.flags() resets every flag it is not given, so the others are passed as they stand.
+        cudnn = self._torch.backends.cudnn
+        with self._lock, self._torch.inference_mode(), cudnn.flags(
+                enabled=cudnn.enabled, benchmark=cudnn.benchmark, benchmark_limit=cudnn.benchmark_limit,
+                deterministic=cudnn.deterministic, allow_tf32=False):
             out = self._model(inputs["input_values"].to(self.device)).mean(dim=0)
         values = out.detach().cpu().numpy().astype(np.float64)
         if values.shape != (len(MODEL_OUTPUTS),) or not np.all(np.isfinite(values)):

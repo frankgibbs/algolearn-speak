@@ -917,31 +917,33 @@ class SpeakService:
         verified = scored_owner and all(c["passed"] for c in labelled.checks)
         log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
                  authenticated, list(labelled.checks))
-        reply_mood, mood_fields = self._read_mood(call, audio, segments)
+        text, mood_fields = self._read_mood(call, audio, segments, labelled.text)
         self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
                                verified=verified, checks=list(labelled.checks), **mood_fields)
         self._keep_clip(call, audio, segments, text, labelled, authenticated, verified, mood_fields)
         self._learn_voice(call, audio, segments, verified)
-        return labelled.text if reply_mood is None else mood.with_mood(labelled.text, reply_mood)
+        return text
 
-    def _read_mood(self, call: str, audio: np.ndarray, segments: list[spk.Segment]) -> tuple[mood.Mood | None, dict]:
+    def _read_mood(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str) -> tuple[str, dict]:
         """The reply's mood (DECISION (Frank, 2026-12-02), design 13.3), on the same captured
         audio as the speaker label, and its fields for LABEL_EVENT and the clip: mood, arousal,
         valence, dominance (z-scores) and mood_ms. The mood line is display-only decoration: a
         failure here is logged as a warning and recorded as MOOD_FAILED_EVENT, the line is
-        dropped (mood None in the fields) and the transcript is returned without it."""
+        dropped (mood None in the fields) and `text` (the labelled transcript) is returned
+        without it; on success it is returned with the line under the speaker line."""
         t0 = time.time()
         try:
             reply_mood = mood.read_mood(audio, segments, tg.PRE_ROLL_SECONDS, self.engines.mood_scores,
                                         self.mood_baseline)
+            with_line = mood.with_mood(text, reply_mood)
         except Exception as e:
             log.warning("mood: scoring this reply failed; the mood line is dropped: %s: %s", type(e).__name__, e,
                         exc_info=True)
             self.link.record_event(mood.MOOD_FAILED_EVENT, call=call, error=f"{type(e).__name__}: {e}")
-            return None, {"mood": None, **{k: None for k in mood.DIMENSIONS}, "mood_ms": None}
+            return text, {"mood": None, **{k: None for k in mood.DIMENSIONS}, "mood_ms": None}
         mood_ms = round((time.time() - t0) * 1000, 1)
         log.info("listen: mood %s in %.0f ms (raw %s)", reply_mood.line(), mood_ms, reply_mood.raw)
-        return reply_mood, {**reply_mood.fields(), "mood_ms": mood_ms}
+        return with_line, {**reply_mood.fields(), "mood_ms": mood_ms}
 
     def _keep_clip(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str,
                    labelled: spk.Labelled, authenticated: bool, verified: bool, mood_fields: dict) -> None:
