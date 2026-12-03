@@ -25,7 +25,8 @@ services:
       SPEAK_LANGUAGE: en
       SPEAK_QUIET_HOURS: "22:00-07:00"
       SPEAK_HOLD_PHRASE: "hold on"       # said alone while a persona speaks: it stops and holds
-      SPEAK_RESUME_PHRASE: "continue"    # said alone while held: it restarts the cut sentence
+      SPEAK_RESUME_PHRASES: "go ahead, continue, proceed"   # any one said alone while held: it restarts the cut sentence
+      SPEAK_INTERRUPT_PHRASE: "let me interrupt"   # said alone while speaking or held: stops for good, then listens (design 15)
       SPEAK_PERSONAS_FILE: /var/lib/speak/personas.json   # docs/DESIGN_PERSONAS.md; seeded with Angie when missing
       SPEAK_MISSED_CALLS_FILE: /var/lib/speak/missed_calls.json   # unreturned missed calls; created empty when missing
       SPEAK_VOICEPRINT_FILE: /var/lib/speak/voiceprint.json   # the owner's voiceprint (enrol_voice); missing = labels "unverified"

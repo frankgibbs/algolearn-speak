@@ -180,11 +180,13 @@ class _Watcher:
     daemon). Every utterance is recorded as a watch_candidate event; the transcript is in
     it only while debug is on (link.audio_stats). Runs on the request thread."""
 
-    def __init__(self, link: "TelegramLink", classify: Callable[[np.ndarray], Classified], accept: str,
-                 mode: str) -> None:
+    def __init__(self, link: "TelegramLink", classify: Callable[[np.ndarray], Classified],
+                 accept: frozenset[str], mode: str) -> None:
         self.link = link
         self.classify = classify
-        self.accept = accept   # the one command this state acts on (hold while playing, resume while held)
+        # The commands this state acts on (speak_protocol.ACCEPT_PLAYING / ACCEPT_HELD): hold or
+        # interrupt while playing, resume or interrupt while held. Any other phrase is ignored.
+        self.accept = accept
         self.mode = mode       # "playing" or "held", for the events
         self.feed = _VadFeed(link._vad_factory(WATCH_SILENCE_SECONDS))
         self.pre_roll: collections.deque[np.ndarray] = collections.deque(
@@ -267,7 +269,7 @@ class _Watcher:
         self.utterance = []
         t0 = time.monotonic()
         c = self.classify(audio)
-        acted = c.phrase is not None and c.phrase == self.accept
+        acted = c.phrase is not None and c.phrase in self.accept
         fields.update(result="transcribed", transcribe_ms=round((time.monotonic() - t0) * 1000),
                       matched=c.phrase, acted=acted)
         if self.link.audio_stats:   # privacy: the transcript only while debug is on (design 4.7)
@@ -1470,8 +1472,9 @@ class TelegramLink:
     # ------------------------------------------------------------ watched audio out (hold on / continue)
 
     def play_watched(self, segments: Iterable[tuple[object, np.ndarray]], rate: int,
-                     classify: Callable[[np.ndarray], Classified], accept: str, pulse_colour: str) -> PlayOutcome:
-        """play_stream, while watching the owner's audio for the `accept` command
+                     classify: Callable[[np.ndarray], Classified], accept: frozenset[str],
+                     pulse_colour: str) -> PlayOutcome:
+        """play_stream, while watching the owner's audio for a command in `accept`
         (docs/DESIGN_INTERRUPT.md, Release 2). `segments` yields (tag, audio); the tag of
         the segment playing at a cut comes back in the outcome. The watch runs between
         segments (while Kokoro makes the next one it pauses; the frames wait in the queue)
@@ -1551,10 +1554,10 @@ class TelegramLink:
                     command_latency_ms=round((time.monotonic() - utterance_end) * 1000))
         return remaining
 
-    def watch_for(self, timeout_s: float, classify: Callable[[np.ndarray], Classified], accept: str,
+    def watch_for(self, timeout_s: float, classify: Callable[[np.ndarray], Classified], accept: frozenset[str],
                   client_left: Callable[[], bool]):
         """The hold: silence goes out (the pump idles) while the owner's audio is watched
-        for the `accept` command. Returns that command, TIMEOUT after `timeout_s`, or
+        for a command in `accept`. Returns the command heard, TIMEOUT after `timeout_s`, or
         CLIENT_LEFT as soon as `client_left()` is true (the request's client went away, so
         nobody waits for the reply). Raises CallEnded if the call ends meanwhile; a classify
         failure propagates. Records hold_start and hold_end (how: the command, expired,

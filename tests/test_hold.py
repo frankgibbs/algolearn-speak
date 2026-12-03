@@ -93,7 +93,7 @@ class TestPlayWatched(WatchCase):
     def test_everything_plays_when_nobody_speaks(self):
         a, b = sine(0.2), sine(0.3, 660.0)
         n0 = len(self.calls.frames)
-        out = self.link.play_watched(iter([("a", a), ("b", b)]), RATE, Classifier("hold"), proto.CMD_HOLD, "80FF00")
+        out = self.link.play_watched(iter([("a", a), ("b", b)]), RATE, Classifier("hold"), proto.ACCEPT_PLAYING, "80FF00")
         pcm = tg.to_call_pcm(a, RATE) + tg.to_call_pcm(b, RATE)
         self.assertEqual(out, tg.PlayOutcome(None, len(pcm), None, 0.5))
         self.assertEqual(b"".join(self.loud(self.calls.frames[n0:])), pcm)
@@ -107,7 +107,7 @@ class TestPlayWatched(WatchCase):
         a, b = sine(2.0), sine(2.0, 660.0)
         n0 = len(self.calls.frames)
         t = self.owner_says(say(1.0, 0.5))
-        out = self.link.play_watched(iter([("a", a), ("b", b)]), RATE, classify, proto.CMD_HOLD, "80FF00")
+        out = self.link.play_watched(iter([("a", a), ("b", b)]), RATE, classify, proto.ACCEPT_PLAYING, "80FF00")
         t.join(5)
         self.assertEqual(out.command, proto.CMD_HOLD)
         self.assertEqual(out.cut_tag, "a")   # cut inside the first 2 s segment
@@ -133,7 +133,7 @@ class TestPlayWatched(WatchCase):
     def test_the_transcript_is_recorded_while_debug_is_on(self):
         self.link.audio_stats = True
         t = self.owner_says(say(1.0, 0.5))
-        self.link.play_watched(iter([("a", sine(2.0))]), RATE, Classifier(None, "hello there"), proto.CMD_HOLD, "80FF00")
+        self.link.play_watched(iter([("a", sine(2.0))]), RATE, Classifier(None, "hello there"), proto.ACCEPT_PLAYING, "80FF00")
         t.join(5)
         (c,) = self.candidates()
         self.assertEqual((c["text"], c["matched"], c["acted"]), ("hello there", None, False))
@@ -141,7 +141,7 @@ class TestPlayWatched(WatchCase):
     def _dropped(self, frames: list[bytes]) -> tuple[dict, Classifier]:
         classify = Classifier("hold")
         t = self.owner_says(frames)
-        out = self.link.play_watched(iter([("a", sine(2.5))]), RATE, classify, proto.CMD_HOLD, "80FF00")
+        out = self.link.play_watched(iter([("a", sine(2.5))]), RATE, classify, proto.ACCEPT_PLAYING, "80FF00")
         t.join(5)
         self.assertIsNone(out.command)   # played to the end
         (c,) = self.candidates()
@@ -168,7 +168,7 @@ class TestPlayWatched(WatchCase):
         frames = say(1.0, 1.0, tail=0.0) + speech_frames(0.7, loud=False) + speech_frames(0.5) \
             + speech_frames(0.6, loud=False)
         t = self.owner_says(frames)
-        out = self.link.play_watched(iter([("a", sine(3.0))]), RATE, classify, proto.CMD_HOLD, "80FF00")
+        out = self.link.play_watched(iter([("a", sine(3.0))]), RATE, classify, proto.ACCEPT_PLAYING, "80FF00")
         t.join(5)
         first, second = self.candidates()
         self.assertEqual(first["result"], "transcribed")   # 1.0 s after 1.0 s of quiet: a candidate
@@ -180,16 +180,26 @@ class TestPlayWatched(WatchCase):
     def test_continue_while_playing_does_nothing(self):
         t = self.owner_says(say(1.0, 0.5))
         out = self.link.play_watched(iter([("a", sine(2.0))]), RATE, Classifier(proto.CMD_RESUME, "continue"),
-                                     proto.CMD_HOLD, "80FF00")
+                                     proto.ACCEPT_PLAYING, "80FF00")
         t.join(5)
         self.assertIsNone(out.command)
         (c,) = self.candidates()
         self.assertEqual((c["matched"], c["acted"]), (proto.CMD_RESUME, False))
 
+    def test_let_me_interrupt_while_playing_cuts_the_speech(self):
+        t = self.owner_says(say(1.0, 0.5))
+        out = self.link.play_watched(iter([("a", sine(2.0)), ("b", sine(2.0))]), RATE,
+                                     Classifier(proto.CMD_INTERRUPT, "let me interrupt"),
+                                     proto.ACCEPT_PLAYING, "80FF00")
+        t.join(5)
+        self.assertEqual(out.command, proto.CMD_INTERRUPT)
+        (c,) = self.candidates()
+        self.assertEqual((c["matched"], c["acted"]), (proto.CMD_INTERRUPT, True))
+
     def test_a_drop_during_watched_playback_raises_call_ended(self):
         threading.Timer(0.3, self.remote_hang_up).start()
         with self.assertRaises(tg.CallEnded):
-            self.link.play_watched(iter([("a", sine(2.0))]), RATE, Classifier(None), proto.CMD_HOLD, "80FF00")
+            self.link.play_watched(iter([("a", sine(2.0))]), RATE, Classifier(None), proto.ACCEPT_PLAYING, "80FF00")
         self.assertFalse(self.link._watching)
         (done,) = events_named(self.link, "speech_stream_done")
         self.assertTrue(done["aborted"])
@@ -200,7 +210,7 @@ class TestPlayWatched(WatchCase):
             raise RuntimeError("kokoro failed")
 
         with self.assertRaisesRegex(RuntimeError, "kokoro failed"):
-            self.link.play_watched(produce(), RATE, Classifier(None), proto.CMD_HOLD, "80FF00")
+            self.link.play_watched(produce(), RATE, Classifier(None), proto.ACCEPT_PLAYING, "80FF00")
         self.assertFalse(self.link._watching)
         self.assertEqual(self.link._outgoing, bytearray())
 
@@ -213,7 +223,7 @@ class TestPlayWatched(WatchCase):
             self.push_incoming(say(1.0, 0.5))
         t = threading.Thread(target=owner)
         t.start()
-        out = self.link.play_watched(iter([("a", a), ("b", b)]), RATE, Classifier("hold"), proto.CMD_HOLD, "80FF00")
+        out = self.link.play_watched(iter([("a", a), ("b", b)]), RATE, Classifier("hold"), proto.ACCEPT_PLAYING, "80FF00")
         t.join(5)
         self.assertEqual((out.command, out.cut_tag), (proto.CMD_HOLD, "b"))
         a_bytes = len(tg.to_call_pcm(a, RATE))
@@ -233,7 +243,7 @@ class TestPlayWatched(WatchCase):
             self.calls.stall_send = 0.2   # the pump sends one frame every 0.2 s: 0.2 s of audio takes 4 s
             self.addCleanup(setattr, self.calls, "stall_send", 0.0)
             with self.assertRaisesRegex(TimeoutError, "playing watched audio did not finish within 0s"):
-                self.link.play_watched(iter([("a", sine(0.2))]), RATE, Classifier(None), proto.CMD_HOLD, "80FF00")
+                self.link.play_watched(iter([("a", sine(0.2))]), RATE, Classifier(None), proto.ACCEPT_PLAYING, "80FF00")
         self.assertFalse(self.link._watching)
         self.assertEqual(self.link._outgoing, bytearray())
         (done,) = events_named(self.link, "speech_stream_done")
@@ -254,16 +264,16 @@ class TestPlayWatchedWithoutCall(LinkCase):
             yield "a", sine(0.1)
 
         with self.assertRaisesRegex(tg.CallEnded, "no connected"):
-            self.link.play_watched(produce(), RATE, Classifier(None), proto.CMD_HOLD, "80FF00")
+            self.link.play_watched(produce(), RATE, Classifier(None), proto.ACCEPT_PLAYING, "80FF00")
         self.assertEqual(touched, [])
         with self.assertRaises(tg.CallEnded):
-            self.link.watch_for(1.0, Classifier(None), proto.CMD_RESUME, NEVER_LEFT)
+            self.link.watch_for(1.0, Classifier(None), proto.ACCEPT_HELD, NEVER_LEFT)
 
 
 class TestWatchFor(WatchCase):
     def test_continue_ends_the_hold(self):
         t = self.owner_says(say(1.0, 0.5))
-        got = self.link.watch_for(10.0, Classifier(proto.CMD_RESUME, "continue"), proto.CMD_RESUME, NEVER_LEFT)
+        got = self.link.watch_for(10.0, Classifier(proto.CMD_RESUME, "continue"), proto.ACCEPT_HELD, NEVER_LEFT)
         t.join(5)
         self.assertEqual(got, proto.CMD_RESUME)
         (end,) = events_named(self.link, "hold_end")
@@ -273,10 +283,20 @@ class TestWatchFor(WatchCase):
         self.assertEqual(c["mode"], "held")
         self.assertFalse(self.link._watching)
 
+    def test_let_me_interrupt_ends_the_hold(self):
+        t = self.owner_says(say(1.0, 0.5))
+        got = self.link.watch_for(10.0, Classifier(proto.CMD_INTERRUPT, "let me interrupt"), proto.ACCEPT_HELD,
+                                  NEVER_LEFT)
+        t.join(5)
+        self.assertEqual(got, proto.CMD_INTERRUPT)
+        (end,) = events_named(self.link, "hold_end")
+        self.assertEqual(end["how"], proto.CMD_INTERRUPT)
+        self.assertFalse(self.link._watching)
+
     def test_hold_on_while_held_does_nothing_and_the_hold_expires(self):
         t = self.owner_says(say(1.0, 0.5))
         t0 = time.monotonic()
-        got = self.link.watch_for(2.0, Classifier(proto.CMD_HOLD), proto.CMD_RESUME, NEVER_LEFT)
+        got = self.link.watch_for(2.0, Classifier(proto.CMD_HOLD), proto.ACCEPT_HELD, NEVER_LEFT)
         t.join(5)
         self.assertIs(got, tg.TIMEOUT)
         self.assertGreaterEqual(time.monotonic() - t0, 2.0)
@@ -287,14 +307,14 @@ class TestWatchFor(WatchCase):
 
     def test_silence_goes_out_while_held(self):
         n0 = len(self.calls.frames)
-        self.link.watch_for(0.3, Classifier(None), proto.CMD_RESUME, NEVER_LEFT)
+        self.link.watch_for(0.3, Classifier(None), proto.ACCEPT_HELD, NEVER_LEFT)
         self.assertEqual(self.loud(self.calls.frames[n0:]), [])
 
     def test_speech_in_the_first_0_8s_of_the_hold_is_dropped(self):
         # "continue" said straight away (0.3 s into the hold) has no leading pause: dropped.
         classify = Classifier(proto.CMD_RESUME, "continue")
         t = self.owner_says(say(0.3, 0.5))
-        got = self.link.watch_for(1.5, classify, proto.CMD_RESUME, NEVER_LEFT)
+        got = self.link.watch_for(1.5, classify, proto.ACCEPT_HELD, NEVER_LEFT)
         t.join(5)
         self.assertIs(got, tg.TIMEOUT)
         (c,) = self.candidates()
@@ -306,7 +326,7 @@ class TestWatchFor(WatchCase):
         now = time.monotonic()
         for f in say(1.0, 0.5):   # a whole "continue" sitting in the queue from before
             self.link._incoming.put((now, f))
-        got = self.link.watch_for(0.5, classify, proto.CMD_RESUME, NEVER_LEFT)
+        got = self.link.watch_for(0.5, classify, proto.ACCEPT_HELD, NEVER_LEFT)
         self.assertIs(got, tg.TIMEOUT)
         self.assertEqual(self.candidates(), [])
         self.assertEqual(classify.calls, [])
@@ -315,7 +335,7 @@ class TestWatchFor(WatchCase):
         left = threading.Event()
         threading.Timer(0.2, left.set).start()
         t0 = time.monotonic()
-        got = self.link.watch_for(10.0, Classifier(None), proto.CMD_RESUME, left.is_set)
+        got = self.link.watch_for(10.0, Classifier(None), proto.ACCEPT_HELD, left.is_set)
         self.assertIs(got, tg.CLIENT_LEFT)
         self.assertLess(time.monotonic() - t0, 2.0)
         (end,) = events_named(self.link, "hold_end")
@@ -328,7 +348,7 @@ class TestWatchFor(WatchCase):
             raise RuntimeError("whisper failed")
         t = self.owner_says(say(1.0, 0.5))
         with self.assertRaisesRegex(RuntimeError, "whisper failed"):
-            self.link.watch_for(10.0, boom, proto.CMD_RESUME, NEVER_LEFT)
+            self.link.watch_for(10.0, boom, proto.ACCEPT_HELD, NEVER_LEFT)
         t.join(5)
         (end,) = events_named(self.link, "hold_end")
         self.assertEqual(end["how"], "error")
@@ -338,7 +358,7 @@ class TestWatchFor(WatchCase):
     def test_a_drop_while_held_raises_call_ended(self):
         threading.Timer(0.2, self.remote_hang_up).start()
         with self.assertRaisesRegex(tg.CallEnded, "during the hold"):
-            self.link.watch_for(10.0, Classifier(None), proto.CMD_RESUME, NEVER_LEFT)
+            self.link.watch_for(10.0, Classifier(None), proto.ACCEPT_HELD, NEVER_LEFT)
         (end,) = events_named(self.link, "hold_end")
         self.assertEqual(end["how"], "call_ended")
         self.assertFalse(self.link._watching)
@@ -347,7 +367,8 @@ class TestWatchFor(WatchCase):
 # ---------------------------------------------------------------------------- the service
 
 SETTINGS = {"SPEAK_QUIET_HOURS": "22:00-07:00", "quiet_window": (1320, 420), "tz": None,
-            "phrases": {"hold on": proto.CMD_HOLD, "continue": proto.CMD_RESUME}}
+            "phrases": {"hold on": proto.CMD_HOLD, "go ahead": proto.CMD_RESUME, "continue": proto.CMD_RESUME,
+                        "proceed": proto.CMD_RESUME, "let me interrupt": proto.CMD_INTERRUPT}}
 
 
 class Clock:
@@ -475,9 +496,12 @@ class ScriptedLink:
         self.log = log
         self.clock = clock
         self._state = tg.CONNECTED
-        self.cuts: list[tuple[int, bool]] = []   # per play_watched: (cut after this many segments, gap?)
+        # per play_watched: (cut after this many segments, gap?[, the command heard; hold by default])
+        self.cuts: list[tuple] = []
         self.holds: list = []                    # per watch_for: (seconds held, result) or an exception
         self.hung_up = 0
+        self.no_speech = False                   # record() hears nobody (TIMEOUT)
+        self.records_fail: list[BaseException] = []   # record() raises these, in turn
         self.fail_hang_up: BaseException | None = None
         self.events: list[tuple[str, dict]] = []
         self.unbound: list[tuple[str, dict]] = []
@@ -508,9 +532,10 @@ class ScriptedLink:
         self.log.append(("play", tags, accept))
         if cut is None or len(tags) < cut[0]:
             return tg.PlayOutcome(None, len(tags), None, len(tags) * 0.5)
+        command = cut[2] if len(cut) > 2 else proto.CMD_HOLD
         if cut[1]:   # the cut fell after the last queued segment had all played
-            return tg.PlayOutcome(proto.CMD_HOLD, len(tags), None, len(tags) * 0.5)
-        return tg.PlayOutcome(proto.CMD_HOLD, len(tags), tags[-1], len(tags) * 0.5 - 0.25)
+            return tg.PlayOutcome(command, len(tags), None, len(tags) * 0.5)
+        return tg.PlayOutcome(command, len(tags), tags[-1], len(tags) * 0.5 - 0.25)
 
     def watch_for(self, timeout_s, classify, accept, client_left):
         self.log.append(("watch_for", round(timeout_s, 1), accept))
@@ -523,7 +548,14 @@ class ScriptedLink:
         return tg.TIMEOUT if seconds >= timeout_s else result
 
     def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
-        self.log.append(("record",))
+        self.log.append(("record", max_seconds, silence_seconds, start_timeout_seconds))
+        if self.records_fail:
+            e = self.records_fail.pop(0)
+            if isinstance(e, tg.CallEnded):
+                self._state = tg.NONE
+            raise e
+        if self.no_speech:
+            return tg.TIMEOUT
         return np.zeros(3 * eng.STT_RATE, dtype=np.float32)  # long enough to verify the speaker
 
     def play(self, audio, rate, speech_from=None, pulse_colour=None) -> None:
@@ -605,7 +637,7 @@ class TestHoldLoop(HoldServiceCase):
     def test_never_held(self):
         self.assertEqual(self.svc.speak(self.sess, self.TEXT, NEVER_LEFT), {"seconds": 1.5, "held_seconds": 0.0})
         self.assertEqual(self.plays(), [[0, 1, 2]])
-        self.assertEqual([e for e in self.log if e[0] == "play"][0][2], proto.CMD_HOLD)
+        self.assertEqual([e for e in self.log if e[0] == "play"][0][2], frozenset({proto.CMD_HOLD, proto.CMD_INTERRUPT}))
 
     def test_continue_restarts_the_cut_sentence_without_resynthesizing(self):
         self.link.cuts = [(2, False)]   # cut while sentence 2 ("Two.") plays
@@ -613,7 +645,7 @@ class TestHoldLoop(HoldServiceCase):
         result = self.svc.speak(self.sess, self.TEXT, NEVER_LEFT)
         self.assertEqual(self.plays(), [[0, 1], [1, 2]])   # "Two." again from its start, then "Three."
         self.assertEqual(self.synths(), [0, 1, 2])          # each sentence synthesized once
-        self.assertIn(("watch_for", 300.0, proto.CMD_RESUME), self.log)
+        self.assertIn(("watch_for", 300.0, frozenset({proto.CMD_RESUME, proto.CMD_INTERRUPT})), self.log)
         self.assertEqual(result, {"seconds": 0.75 + 1.0, "held_seconds": 42.0})
 
     def test_a_long_sentence_resumes_at_its_first_chunk(self):
@@ -628,7 +660,7 @@ class TestHoldLoop(HoldServiceCase):
         self.link.holds = [(200.0, proto.CMD_RESUME), (150.0, proto.CMD_RESUME)]
         result = self.svc.speak(self.sess, self.TEXT, NEVER_LEFT)
         self.assertEqual([e for e in self.log if e[0] == "watch_for"],
-                         [("watch_for", 300.0, proto.CMD_RESUME), ("watch_for", 100.0, proto.CMD_RESUME)])
+                         [("watch_for", 300.0, proto.ACCEPT_HELD), ("watch_for", 100.0, proto.ACCEPT_HELD)])
         self.assertEqual(result[proto.REPLY_INTERRUPTION]["cut_index"], 1)
         self.assertEqual(result[proto.REPLY_HELD_SECONDS], 300.0)
 
@@ -666,7 +698,7 @@ class TestHoldLoop(HoldServiceCase):
             self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
         self.assertEqual(self.link.hung_up, 0)   # owner decision 2026-10-16: the call stays up
         self.assertEqual(self.plays(), [[0]])     # nothing more is played
-        self.assertNotIn(("record",), self.log)
+        self.assertNotIn("record", [e[0] for e in self.log])
 
     def test_the_client_left_predicate_reaches_the_hold(self):
         seen = []
@@ -690,7 +722,7 @@ class TestHoldLoop(HoldServiceCase):
         result = self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
         self.assertNotIn("text", result)
         self.assertEqual(result[proto.REPLY_INTERRUPTION]["unspoken"], self.TEXT)
-        self.assertNotIn(("record",), self.log)
+        self.assertNotIn("record", [e[0] for e in self.log])
         self.assertNotIn(("transcribe",), self.log)
         self.assertEqual(self.link.hung_up, 1)
 
@@ -721,8 +753,105 @@ class TestHoldLoop(HoldServiceCase):
         self.link.holds = [tg.CallEnded("the Telegram call ended during the hold")]
         with self.assertRaisesRegex(d.CallEndedError, "ended during converse.*during the hold"):
             self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
-        self.assertNotIn(("record",), self.log)
+        self.assertNotIn("record", [e[0] for e in self.log])
         self.assertEqual(self.link.hung_up, 0)
+
+
+class TestInterrupt(HoldServiceCase):
+    """DECISION (Frank, 2026-12-02), docs/DESIGN_REMOTE_DAEMON.md section 15."""
+
+    def floor_releases(self):
+        return [e for e in self.link.events if e[0] == d.FLOOR_RELEASE_EVENT]
+
+    def test_interrupt_while_speaking_stops_and_gives_him_the_turn(self):
+        self.sess.expect("x")
+        self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]   # while "Two." plays
+        result = self.svc.converse(self.sess, self.TEXT, 30, 1.5, 20, NEVER_LEFT)
+        self.assertEqual(result, {
+            "text": HEARD, proto.REPLY_HELD_SECONDS: 0.0,
+            proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": 2,
+                                       "sentence_count": 3, "cut_sentence": "Two.", "unspoken": "Two. Three."}})
+        self.assertEqual(self.plays(), [[0, 1]])               # nothing more is played
+        self.assertNotIn("watch_for", [e[0] for e in self.log])
+        self.assertIn(("record", 30, 1.5, 20), self.log)        # converse's own listen parameters
+        self.assertEqual(self.link.hung_up, 0)
+        self.assertIsNotNone(self.sess.generation)              # the call is not ended: still expected
+
+    def test_interrupt_during_a_hold(self):
+        self.link.cuts = [(1, False)]
+        self.link.holds = [(12.0, proto.CMD_INTERRUPT)]
+        result = self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
+        self.assertEqual(result[proto.REPLY_HELD_SECONDS], 12.0)
+        self.assertEqual(result[proto.REPLY_INTERRUPTION]["unspoken"], self.TEXT)
+        self.assertEqual(result[proto.REPLY_INTERRUPTION]["cut_index"], 1)
+        self.assertEqual(result["text"], HEARD)
+        self.assertEqual(self.plays(), [[0]])                  # no resume
+        self.assertEqual(self.link.hung_up, 0)
+
+    def test_an_interrupt_after_everything_played_leaves_nothing_unsaid(self):
+        self.link.cuts = [(3, True, proto.CMD_INTERRUPT)]
+        result = self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
+        self.assertEqual(result[proto.REPLY_INTERRUPTION],
+                         {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": None, "sentence_count": 3,
+                          "cut_sentence": None, "unspoken": ""})
+        self.assertEqual(result["text"], HEARD)
+
+    def test_speak_listens_with_listens_defaults_and_keeps_the_floor(self):
+        self.sess.expect("x")
+        self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
+        result = self.svc.speak(self.sess, self.TEXT, NEVER_LEFT)
+        self.assertEqual(result["text"], HEARD)
+        self.assertEqual(result["seconds"], 0.75)
+        self.assertEqual(result[proto.REPLY_INTERRUPTION]["unspoken"], "Two. Three.")
+        self.assertIn(("record", proto.LISTEN_MAX_SECONDS, proto.LISTEN_SILENCE_SECONDS,
+                       proto.LISTEN_START_TIMEOUT_SECONDS), self.log)
+        self.assertEqual(self.link.hung_up, 0)                  # no sign-off hang-up
+        self.assertNotIn(proto.REPLY_CALL_ENDED, result)
+        self.assertEqual(self.floor_releases(), [])            # the floor stays with this session
+        self.assertIsNotNone(self.sess.generation)
+
+    def test_a_speak_that_played_through_still_signs_off(self):
+        self.svc.speak(self.sess, self.TEXT, NEVER_LEFT)
+        self.assertEqual(self.link.hung_up, 1)
+        self.assertEqual(len(self.floor_releases()), 1)
+
+    def test_no_speech_after_an_interrupt_returns_no_text(self):
+        self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
+        self.link.no_speech = True
+        for op in (lambda: self.svc.speak(self.sess, self.TEXT, NEVER_LEFT),
+                   lambda: self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)):
+            self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
+            result = op()
+            self.assertNotIn("text", result)
+            self.assertEqual(result[proto.REPLY_INTERRUPTION]["unspoken"], "Two. Three.")
+        self.assertEqual(self.link.hung_up, 0)
+
+    def test_an_error_after_an_interrupt_carries_the_unspoken_text(self):
+        self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
+        self.link.records_fail = [OSError("mic gone")]
+        with self.assertRaisesRegex(RuntimeError, "OSError: mic gone; the owner had interrupted, "
+                                                  "not spoken: 'Two. Three.'"):
+            self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
+
+    def test_a_call_drop_after_an_interrupt_stays_call_ended(self):
+        self.sess.expect("x")
+        self.link.cuts = [(2, False, proto.CMD_INTERRUPT)]
+        self.link.records_fail = [tg.CallEnded("the Telegram call ended during the recording")]
+        with self.assertRaisesRegex(d.CallEndedError, "not spoken: 'Two. Three.'"):
+            self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
+
+    def test_an_error_without_an_interrupt_is_unchanged(self):
+        self.link.records_fail = [OSError("mic gone")]
+        with self.assertRaises(OSError):
+            self.svc.converse(self.sess, self.TEXT, 120, 2.0, 45, NEVER_LEFT)
+
+    def test_enrol_voice_interrupted_enrols_nothing(self):
+        self.link.cuts = [(1, False, proto.CMD_INTERRUPT)]
+        result = self.svc.enrol_voice(self.sess, self.TEXT, NEVER_LEFT)
+        self.assertNotIn("voiceprint", result)
+        self.assertEqual(result["text"], HEARD)
+        self.assertEqual(result[proto.REPLY_INTERRUPTION]["unspoken"], self.TEXT)
+        self.assertNotIn(spk.ENROL_EVENT, [e[0] for e in self.link.events])
 
 
 class TestClassify(HoldServiceCase):
@@ -735,6 +864,9 @@ class TestClassify(HoldServiceCase):
         self.assertEqual(self.heard(" hold   ON! "), proto.CMD_HOLD)
         self.assertEqual(self.heard("Hold-on"), proto.CMD_HOLD)
         self.assertEqual(self.heard("Continue."), proto.CMD_RESUME)
+        self.assertEqual(self.heard("Go ahead."), proto.CMD_RESUME)
+        self.assertEqual(self.heard("Proceed!"), proto.CMD_RESUME)
+        self.assertEqual(self.heard("Let me interrupt."), proto.CMD_INTERRUPT)
 
     def test_anything_more_or_less_is_not_a_command(self):
         for text in ("Hold on, what was that?", "hold", "please continue", "on hold", "", "Continued."):
@@ -746,26 +878,40 @@ class TestClassify(HoldServiceCase):
 
 
 class TestPhraseSettings(unittest.TestCase):
-    def test_both_phrases_are_required_settings(self):
-        self.assertIn("SPEAK_HOLD_PHRASE", d.REQUIRED_SPEAK_ENV)
-        self.assertIn("SPEAK_RESUME_PHRASE", d.REQUIRED_SPEAK_ENV)
+    def test_every_phrase_setting_is_required(self):
+        for name in ("SPEAK_HOLD_PHRASE", "SPEAK_RESUME_PHRASES", "SPEAK_INTERRUPT_PHRASE"):
+            self.assertIn(name, d.REQUIRED_SPEAK_ENV)
+        self.assertNotIn("SPEAK_RESUME_PHRASE", d.REQUIRED_SPEAK_ENV)
 
     def test_parse(self):
-        self.assertEqual(d.parse_phrases("Hold on", "continue."), {"hold on": proto.CMD_HOLD,
-                                                                    "continue": proto.CMD_RESUME})
+        self.assertEqual(d.parse_phrases("Hold on", "Go ahead, continue., proceed", "Let me interrupt"),
+                         {"hold on": proto.CMD_HOLD, "go ahead": proto.CMD_RESUME, "continue": proto.CMD_RESUME,
+                          "proceed": proto.CMD_RESUME, "let me interrupt": proto.CMD_INTERRUPT})
+
+    def test_one_resume_phrase_is_enough(self):
+        self.assertEqual(d.parse_phrases("hold on", "continue", "let me interrupt")["continue"], proto.CMD_RESUME)
 
     def test_a_phrase_with_nothing_to_say_is_refused(self):
-        with self.assertRaisesRegex(RuntimeError, "SPEAK_RESUME_PHRASE"):
-            d.parse_phrases("hold on", "...")
+        with self.assertRaisesRegex(RuntimeError, "SPEAK_RESUME_PHRASES"):
+            d.parse_phrases("hold on", "go ahead, ...", "let me interrupt")
+        with self.assertRaisesRegex(RuntimeError, "SPEAK_RESUME_PHRASES"):
+            d.parse_phrases("hold on", "go ahead,,continue", "let me interrupt")   # an empty item
+        with self.assertRaisesRegex(RuntimeError, "SPEAK_INTERRUPT_PHRASE"):
+            d.parse_phrases("hold on", "continue", "!")
 
     def test_the_same_phrase_twice_is_refused(self):
-        with self.assertRaisesRegex(RuntimeError, "the same phrase"):
-            d.parse_phrases("hold on", "Hold on!")
+        with self.assertRaisesRegex(RuntimeError, "SPEAK_HOLD_PHRASE and SPEAK_RESUME_PHRASES both have"):
+            d.parse_phrases("hold on", "go ahead, Hold on!", "let me interrupt")
+        with self.assertRaisesRegex(RuntimeError, "SPEAK_RESUME_PHRASES and SPEAK_RESUME_PHRASES both have"):
+            d.parse_phrases("hold on", "continue, Continue.", "let me interrupt")
+        with self.assertRaisesRegex(RuntimeError, "SPEAK_RESUME_PHRASES and SPEAK_INTERRUPT_PHRASE both have"):
+            d.parse_phrases("hold on", "continue", "Continue")
 
     def test_load_settings_reads_them(self):
         env = {"SPEAK_KOKORO_MODEL": "m", "SPEAK_VOICE": "af_heart", "SPEAK_SPEED": "1.0",
                "SPEAK_WHISPER_MODEL": "w", "SPEAK_LANGUAGE": "en", "SPEAK_QUIET_HOURS": "22:00-07:00",
-               "SPEAK_HOLD_PHRASE": "hold on", "SPEAK_RESUME_PHRASE": "continue", "TZ": "America/Los_Angeles",
+               "SPEAK_HOLD_PHRASE": "hold on", "SPEAK_RESUME_PHRASES": "go ahead, continue",
+               "SPEAK_INTERRUPT_PHRASE": "let me interrupt", "TZ": "America/Los_Angeles",
                "SPEAK_PERSONAS_FILE": "/var/lib/speak/personas.json",
                "SPEAK_MISSED_CALLS_FILE": "/var/lib/speak/missed_calls.json",
                "SPEAK_VOICEPRINT_FILE": "/var/lib/speak/voiceprint.json",
@@ -774,7 +920,9 @@ class TestPhraseSettings(unittest.TestCase):
                "SPEAK_MOOD_BASELINE_FILE": "/var/lib/speak/mood_baseline.json",
                "SPEAK_MOOD_TURNS_FILE": "/var/lib/speak/mood_turns.jsonl"}
         with mock.patch.dict(os.environ, env):
-            self.assertEqual(d.load_settings()["phrases"], {"hold on": proto.CMD_HOLD, "continue": proto.CMD_RESUME})
+            self.assertEqual(d.load_settings()["phrases"],
+                             {"hold on": proto.CMD_HOLD, "go ahead": proto.CMD_RESUME, "continue": proto.CMD_RESUME,
+                              "let me interrupt": proto.CMD_INTERRUPT})
         env.pop("SPEAK_HOLD_PHRASE")
         with mock.patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, "SPEAK_HOLD_PHRASE"):
@@ -784,7 +932,8 @@ class TestPhraseSettings(unittest.TestCase):
         with open(os.path.join(ROOT, "docker-compose.yml")) as f:
             compose = f.read()
         self.assertIn('SPEAK_HOLD_PHRASE: "hold on"', compose)
-        self.assertIn('SPEAK_RESUME_PHRASE: "continue"', compose)
+        self.assertIn('SPEAK_RESUME_PHRASES: "go ahead, continue, proceed"', compose)
+        self.assertIn('SPEAK_INTERRUPT_PHRASE: "let me interrupt"', compose)
 
 
 # ---------------------------------------------------------------------------- engines
@@ -858,6 +1007,36 @@ class TestClient(unittest.TestCase):
         converse = {k: v for k, v in self.EXPIRED.items() if k != "seconds"}
         self.assertEqual(client._converse_result(converse), expected)
 
+    INTERRUPTED = {"ok": True, "seconds": 3.2, proto.REPLY_HELD_SECONDS: 0.0, "text": "[speaker: Frank]\nwait",
+                   proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": 3,
+                                              "sentence_count": 5, "cut_sentence": "Third.",
+                                              "unspoken": "Third. Fourth. Fifth."}}
+
+    def test_interrupted_result(self):
+        expected = ('[interrupted by the owner; he has the turn]\n'
+                    'cut off in sentence 3 of 5: "Third."\n'
+                    'not spoken (from the cut sentence): "Third. Fourth. Fifth."\n'
+                    '[speaker: Frank]\nwait' + proto.AUDIO_NOTE)
+        self.assertEqual(client._speak_result(self.INTERRUPTED), expected)
+        self.assertEqual(client._converse_result(self.INTERRUPTED), expected)
+        self.assertEqual(client._enrol_voice_result(self.INTERRUPTED), expected)
+
+    def test_interrupted_during_a_hold_with_nothing_said_and_nothing_unsaid(self):
+        reply = {**self.INTERRUPTED, proto.REPLY_HELD_SECONDS: 12.4,
+                 proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": None,
+                                            "sentence_count": 5, "cut_sentence": None, "unspoken": ""}}
+        del reply["text"]
+        self.assertEqual(client._converse_result(reply),
+                         '[interrupted by the owner during a 12s hold; he has the turn]\n'
+                         'nothing was left unsaid: every sentence had been spoken\n'
+                         '[he said nothing after interrupting; the call is up: listen() to hear him]'
+                         + proto.AUDIO_NOTE)
+
+    def test_the_speak_budget_covers_the_listen_after_an_interrupt(self):
+        self.assertEqual(client._interrupt_listen_budget(),
+                         client._listen_budget(proto.LISTEN_MAX_SECONDS, proto.LISTEN_START_TIMEOUT_SECONDS))
+        self.assertGreater(client._interrupt_listen_budget(), proto.LISTEN_MAX_SECONDS)
+
     def test_an_unknown_interruption_raises(self):
         bad = {**self.EXPIRED, proto.REPLY_INTERRUPTION: {"command": "pause"}}
         with self.assertRaisesRegex(RuntimeError, "unknown interruption"):
@@ -865,9 +1044,17 @@ class TestClient(unittest.TestCase):
 
     def test_the_instructions_and_docstrings_explain_holds(self):
         self.assertIn("hold expired", client._INSTRUCTIONS)
-        self.assertIn('Never speak "hold on" or "continue"', client._INSTRUCTIONS)
-        for tool in (client.speak, client.converse):
-            self.assertIn("[hold expired after 300s; the call was ended]", tool.__doc__)
+        self.assertIn("Never say a command phrase alone.", client._INSTRUCTIONS)
+        self.assertIn("[interrupted by the owner...]", client._INSTRUCTIONS)
+        for tool in (client.speak, client.converse, client.enrol_voice):
+            flat = self._flat(tool.__doc__)
+            self.assertIn("[hold expired after 300s; the call was ended]", flat)
+            self.assertIn('"go ahead", "continue" or "proceed"', flat)
+            self.assertIn('"let me interrupt" by itself', flat)
+            self.assertIn("[interrupted by the owner; he has the turn]", flat)
+            self.assertIn("[he said nothing after interrupting; the call is up: listen() to hear him]", flat)
+            self.assertIn("nothing was left unsaid: every sentence had been spoken", flat)
+            self.assertIn("There is no voice check on the phrases", flat)
 
     @staticmethod
     def _flat(text: str) -> str:
@@ -915,7 +1102,7 @@ class TestClient(unittest.TestCase):
                         "After your sign-off, do nothing more on the call: with nobody else waiting the daemon "
                         'hangs up ("[call ended: nobody else was waiting]"), otherwise the next session goes.',
                         "call back. hang_up() only when he asks.",
-                        'Never speak "hold on" or "continue" as a sentence by itself.'):
+                        "Never say a command phrase alone."):
             self.assertIn(wording, flat)
         # Owner decision 2026-10-28 supersedes 2026-10-27: no status()/hang_up() step after the sign-off.
         self.assertNotIn("After your sign-off, call status()", flat)

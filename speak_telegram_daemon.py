@@ -97,7 +97,8 @@ MAX_DEBUG_LINES = 1000
 DEBUG_LOGGERS = ("speak", "pytgcalls", "ntgcalls", "telethon")   # ntgcalls' native C++ log has no Python hook
 REQUIRED_TELEGRAM_ENV = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSION", "TELEGRAM_CALL_TARGET")
 REQUIRED_SPEAK_ENV = ("SPEAK_KOKORO_MODEL", "SPEAK_VOICE", "SPEAK_SPEED", "SPEAK_WHISPER_MODEL",
-                      "SPEAK_LANGUAGE", "SPEAK_QUIET_HOURS", "SPEAK_HOLD_PHRASE", "SPEAK_RESUME_PHRASE",
+                      "SPEAK_LANGUAGE", "SPEAK_QUIET_HOURS", "SPEAK_HOLD_PHRASE", "SPEAK_RESUME_PHRASES",
+                      "SPEAK_INTERRUPT_PHRASE",
                       "SPEAK_PERSONAS_FILE", "SPEAK_MISSED_CALLS_FILE", "SPEAK_VOICEPRINT_FILE", "SPEAK_PULSE_TARGET",
                       "SPEAK_REPLY_CLIPS_DIR", "SPEAK_REPLY_CLIPS_MAX_MB", "SPEAK_MOOD_BASELINE_FILE",
                       "SPEAK_MOOD_TURNS_FILE", "TZ")
@@ -190,17 +191,24 @@ def normalize_phrase(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9']+", " ", text.lower()).split())
 
 
-def parse_phrases(hold: str, resume: str) -> dict[str, str]:
-    """SPEAK_HOLD_PHRASE / SPEAK_RESUME_PHRASE -> {normalized phrase: command}. Both must
-    still say something once normalized, and they must differ."""
-    norm = {proto.CMD_HOLD: normalize_phrase(hold), proto.CMD_RESUME: normalize_phrase(resume)}
-    for name, raw, value in (("SPEAK_HOLD_PHRASE", hold, norm[proto.CMD_HOLD]),
-                             ("SPEAK_RESUME_PHRASE", resume, norm[proto.CMD_RESUME])):
+def parse_phrases(hold: str, resume: str, interrupt: str) -> dict[str, str]:
+    """SPEAK_HOLD_PHRASE, SPEAK_RESUME_PHRASES (comma-separated, any number) and
+    SPEAK_INTERRUPT_PHRASE -> {normalized phrase: command} (docs/DESIGN_REMOTE_DAEMON.md
+    section 15). Every phrase must still say something once normalized, and no two may
+    normalize alike, whatever their commands."""
+    entries = [("SPEAK_HOLD_PHRASE", hold, proto.CMD_HOLD)]
+    entries += [("SPEAK_RESUME_PHRASES", raw, proto.CMD_RESUME) for raw in resume.split(",")]
+    entries.append(("SPEAK_INTERRUPT_PHRASE", interrupt, proto.CMD_INTERRUPT))
+    phrases: dict[str, str] = {}
+    names: dict[str, str] = {}
+    for name, raw, command in entries:
+        value = normalize_phrase(raw)
         if not value:
-            raise RuntimeError(f"{name}={raw!r} has no letters or digits")
-    if norm[proto.CMD_HOLD] == norm[proto.CMD_RESUME]:
-        raise RuntimeError(f"SPEAK_HOLD_PHRASE and SPEAK_RESUME_PHRASE are the same phrase ({norm[proto.CMD_HOLD]!r})")
-    return {phrase: command for command, phrase in norm.items()}
+            raise RuntimeError(f"{name} has a phrase with no letters or digits ({raw!r})")
+        if value in phrases:
+            raise RuntimeError(f"{names[value]} and {name} both have the phrase {value!r}")
+        phrases[value], names[value] = command, name
+    return phrases
 
 
 def _require_env(names: tuple[str, ...]) -> dict[str, str]:
@@ -231,7 +239,8 @@ def load_settings() -> dict:
     except ValueError:
         raise RuntimeError(f"SPEAK_REPLY_CLIPS_MAX_MB={env['SPEAK_REPLY_CLIPS_MAX_MB']!r} is not a whole number") from None
     return {**env, "SPEAK_SPEED": speed, "SPEAK_REPLY_CLIPS_MAX_MB": clips_max_mb, "tz": tz, "quiet_window": parse_quiet_hours(env["SPEAK_QUIET_HOURS"]),
-            "phrases": parse_phrases(env["SPEAK_HOLD_PHRASE"], env["SPEAK_RESUME_PHRASE"]),
+            "phrases": parse_phrases(env["SPEAK_HOLD_PHRASE"], env["SPEAK_RESUME_PHRASES"],
+                                     env["SPEAK_INTERRUPT_PHRASE"]),
             "pulse_target": tg.parse_pulse_target(env["SPEAK_PULSE_TARGET"])}
 
 
@@ -591,10 +600,16 @@ class Session:
         self.changed = True
 
 
+def _was_interrupted(spoken: "Spoken") -> bool:
+    """The owner said "let me interrupt" during this speech (section 15)."""
+    return spoken.interruption is not None and spoken.interruption["command"] == proto.INTERRUPTION_INTERRUPTED
+
+
 @dataclasses.dataclass
 class Spoken:
     """What _speak did: the seconds of speech sent, the seconds the owner held it, and,
-    when a hold expired, the interruption for the reply (REPLY_INTERRUPTION)."""
+    when a hold expired or the owner interrupted, the interruption for the reply
+    (REPLY_INTERRUPTION; its "command" says which)."""
     seconds: float
     held_seconds: float
     interruption: dict | None = None
@@ -782,7 +797,8 @@ class SpeakService:
 
     def classify(self, audio: np.ndarray) -> tg.Classified:
         """One watch candidate: Whisper, then an exact match of the WHOLE normalized
-        transcript against the two phrases (no names, no fuzzy match; docs/DESIGN_INTERRUPT.md section 4.2)."""
+        transcript against the command phrases (no names, no fuzzy match, no speaker check;
+        docs/DESIGN_INTERRUPT.md section 4.2, docs/DESIGN_REMOTE_DAEMON.md section 15)."""
         text = self.engines.transcribe(audio)
         return tg.Classified(self.phrases.get(normalize_phrase(text)), text)
 
@@ -795,8 +811,11 @@ class SpeakService:
         its beginning. The holds of one speech may add up to HOLD_MAX_SECONDS; then the hold
         has expired and the result carries the interruption (the caller ends the call). A
         hold whose client goes away (`client_left`) ends at once and raises
-        (_client_left_during_hold). Returns once all of it has played (or the hold expired), so the listen that follows
-        never overlaps outgoing speech."""
+        (_client_left_during_hold). "let me interrupt", while it plays or is held, ends the
+        speech for good (DECISION (Frank, 2026-12-02), docs/DESIGN_REMOTE_DAEMON.md section
+        15): the result carries an "interrupted" interruption with what was not said, and the
+        caller listens. Returns once all of it has played (or the hold expired, or he
+        interrupted), so the listen that follows never overlaps outgoing speech."""
         text = self._spoken_text(text)
         pieces = split_sentences(text)
         # The voice is asked per sentence: a persona change lands on the next sentence, and a
@@ -806,17 +825,19 @@ class SpeakService:
         while True:
             # The case lights take the persona's colour at the start of each utterance.
             colour = self.personas.persona_of(speaker.project).pulse_colour
-            out = self.link.play_watched(segments.from_sentence(start), TTS_RATE, self.classify, proto.CMD_HOLD,
-                                         colour)
+            out = self.link.play_watched(segments.from_sentence(start), TTS_RATE, self.classify,
+                                         proto.ACCEPT_PLAYING, colour)
             seconds += out.seconds
             if out.command is None:
                 return Spoken(seconds, held)
             cut = out.cut_tag if out.cut_tag is not None else segments.next_index()
+            if out.command == proto.CMD_INTERRUPT:
+                return Spoken(seconds, held, self._interrupted(pieces, cut, "while speaking"))
             if cut is None:   # held after the last sentence had all been sent: nothing is left to say
                 log.info("hold after the whole speech had played; nothing to resume")
                 return Spoken(seconds, held)
             t0 = time.monotonic()
-            got = self.link.watch_for(proto.HOLD_MAX_SECONDS - held, self.classify, proto.CMD_RESUME, client_left)
+            got = self.link.watch_for(proto.HOLD_MAX_SECONDS - held, self.classify, proto.ACCEPT_HELD, client_left)
             held += time.monotonic() - t0
             if got is tg.CLIENT_LEFT:
                 self._client_left_during_hold(speaker, held)
@@ -825,8 +846,53 @@ class SpeakService:
                     "command": proto.INTERRUPTION_HOLD_EXPIRED, "cut_index": cut + 1,
                     "sentence_count": len(pieces), "cut_sentence": pieces[cut],
                     "unspoken": " ".join(pieces[cut:])})
+            if got == proto.CMD_INTERRUPT:
+                return Spoken(seconds, held, self._interrupted(pieces, cut, "during a hold"))
             log.info("resumed after %.1fs on hold, at sentence %d of %d", held, cut + 1, len(pieces))
             start = cut
+
+    @staticmethod
+    def _interrupted(pieces: list[str], cut: int | None, when: str) -> dict:
+        """The "interrupted" interruption: what was not said, from the start of the sentence
+        the speech was cut in (`cut`, 0-based; None when every sentence had been sent)."""
+        log.info("interrupted %s at sentence %s of %d", when, None if cut is None else cut + 1, len(pieces))
+        return {"command": proto.INTERRUPTION_INTERRUPTED, "cut_index": None if cut is None else cut + 1,
+                "sentence_count": len(pieces), "cut_sentence": None if cut is None else pieces[cut],
+                "unspoken": "" if cut is None else " ".join(pieces[cut:])}
+
+    def _listen_after_interrupt(self, max_seconds: float, silence_seconds: float,
+                                start_timeout_seconds: float) -> str | None:
+        """The owner said "let me interrupt": he has the turn (section 15). His words, labelled
+        as any reply; None when he said nothing within the start timeout (the reply still
+        carries the interruption, so the unsaid text is not lost)."""
+        try:
+            return self._listen(max_seconds, silence_seconds, start_timeout_seconds)
+        except NoSpeech:
+            log.info("interrupted, then no speech within %.0fs", start_timeout_seconds)
+            return None
+
+    @staticmethod
+    def _keep_unspoken(box: dict, fn: Callable):
+        """Runs an op's guarded round trip. When it fails after the owner interrupted, the
+        unsaid text goes into the error, so the session still has it (section 15)."""
+        try:
+            return fn()
+        except Exception as e:
+            spoken = box.get("spoken")
+            if spoken is None or not _was_interrupted(spoken):
+                raise
+            note = f"; the owner had interrupted, not spoken: {spoken.interruption['unspoken']!r}"
+            if isinstance(e, CallEndedError):
+                raise CallEndedError(f"{e}{note}") from e
+            raise RuntimeError(f"{type(e).__name__}: {e}{note}") from e
+
+    def _interrupt_reply(self, spoken: Spoken, heard: str | None, reply: dict) -> dict:
+        """The reply after "let me interrupt": REPLY_INTERRUPTION, and "text" when he spoke."""
+        out = {**reply, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1),
+               proto.REPLY_INTERRUPTION: spoken.interruption}
+        if heard is not None:
+            out["text"] = heard
+        return out
 
     def _spoken_text(self, text: str) -> str:
         """`text` without markdown; raises ValueError when nothing is left to say. Checked
@@ -1013,14 +1079,29 @@ class SpeakService:
         # speak that raised while the call is up releases the floor and leaves the call up,
         # so the agent can send its sign-off again. The hang-up runs outside any exception
         # handler, so it can never mask or replace a speak error.
+        # DECISION (Frank, 2026-12-02), design section 15: "let me interrupt" gives him the turn,
+        # so the speak listens with listen's defaults and keeps the floor (no yield, no sign-off
+        # hang-up): the session answers him.
+        box: dict[str, Spoken] = {}
+
+        def round_trip() -> str | None:
+            box["spoken"] = spoken = self._speak(sess.speaker, text, client_left)
+            if not _was_interrupted(spoken):
+                return None
+            return self._listen_after_interrupt(proto.LISTEN_MAX_SECONDS, proto.LISTEN_SILENCE_SECONDS,
+                                                proto.LISTEN_START_TIMEOUT_SECONDS)
+
         try:
-            spoken = self.guard_call(sess, "speak", lambda: self._speak(sess.speaker, text, client_left))
+            heard = self._keep_unspoken(box, lambda: self.guard_call(sess, "speak", round_trip))
         except CallEndedError:
             raise
         except BaseException:
             self.lock.yield_floor(sess.speaker, FLOOR_SPEAK)
             raise
+        spoken = box["spoken"]
         reply = {"seconds": round(spoken.seconds, 3)}
+        if _was_interrupted(spoken):
+            return self._interrupt_reply(spoken, heard, reply)   # the floor stays with this session
         if spoken.interruption is not None:
             return self._hold_expired(sess, "speak", spoken, reply)   # yields FLOOR_HOLD_EXPIRED
         waiting = self.lock.yield_floor(sess.speaker, FLOOR_SPEAK)
@@ -1064,12 +1145,16 @@ class SpeakService:
 
         def round_trip() -> str | None:
             box["spoken"] = spoken = self._speak(sess.speaker, text, client_left)
+            if _was_interrupted(spoken):   # he has the turn (section 15)
+                return self._listen_after_interrupt(max_seconds, silence_seconds, start_timeout_seconds)
             if spoken.interruption is not None:
                 return None   # owner decision 2026-10-16: no listen after an expired hold
             return self._listen(max_seconds, silence_seconds, start_timeout_seconds)
 
-        heard = self.guard_call(sess, "converse", round_trip)
+        heard = self._keep_unspoken(box, lambda: self.guard_call(sess, "converse", round_trip))
         spoken = box["spoken"]
+        if _was_interrupted(spoken):
+            return self._interrupt_reply(spoken, heard, {})
         if spoken.interruption is not None:
             return self._hold_expired(sess, "converse", spoken, {})
         return {"text": heard, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1)}
@@ -1081,7 +1166,9 @@ class SpeakService:
         replaces the stored voiceprint; a refused one (too little speech, not one consistent
         voice) stores nothing and raises ValueError saying why. The chime plays either way:
         the words were heard. Reply {"voiceprint": the stored fields but the embedding, "text":
-        the words, unlabelled}. A hold that expired during `text` ends as converse's does."""
+        the words, unlabelled}. A hold that expired during `text` ends as converse's does.
+        "let me interrupt" during `text` (section 15) enrols nothing: his next words are
+        heard as a listen with listen's defaults and returned with the interruption."""
         self.require_call(sess, "enrol_voice")
         self._spoken_text(text)
         self._take_turn(sess, "enrol_voice")
@@ -1089,6 +1176,9 @@ class SpeakService:
 
         def round_trip():
             box["spoken"] = spoken = self._speak(sess.speaker, text, client_left)
+            if _was_interrupted(spoken):
+                return self._listen_after_interrupt(proto.LISTEN_MAX_SECONDS, proto.LISTEN_SILENCE_SECONDS,
+                                                    proto.LISTEN_START_TIMEOUT_SECONDS)
             if spoken.interruption is not None:
                 return None
             captured = self._capture(proto.ENROL_MAX_SECONDS, proto.ENROL_SILENCE_SECONDS,
@@ -1096,8 +1186,10 @@ class SpeakService:
             self._after_capture(lambda: self.link.play(chime_pcm(), TTS_RATE))
             return captured
 
-        captured = self.guard_call(sess, "enrol_voice", round_trip)
+        captured = self._keep_unspoken(box, lambda: self.guard_call(sess, "enrol_voice", round_trip))
         spoken = box["spoken"]
+        if _was_interrupted(spoken):
+            return self._interrupt_reply(spoken, captured, {})
         if spoken.interruption is not None:
             return self._hold_expired(sess, "enrol_voice", spoken, {})
         audio, segments, words = captured

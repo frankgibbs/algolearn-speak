@@ -2091,3 +2091,98 @@ the transcript.
 He thinks while he talks; the 2.0 s silence wait stays as it is, and turns
 stay as they are ("stick with turns"). This is a decision, not a measured
 property of the system.
+
+## 15. Voice commands: three resume phrases and "let me interrupt" (2026-12-02)
+
+### 15.1 What the owner decided
+
+**DECISION (Frank, 2026-12-02, on a call at about 19:00 PT).** These are his
+choices, not measured properties of the system:
+
+- "hold on" freezes the persona mid-reply, as it does today.
+- "go ahead", "continue" and "proceed" each resume from where she stopped.
+  All three must work.
+- "let me interrupt", said while she is talking or during a hold, stops her.
+  The text she had not said is kept and returned to the Claude session in the
+  converse() result, in the same style as the existing "not spoken" text, so
+  the thought is not lost. Then Frank has the turn: the daemon listens and
+  returns his next utterance.
+- Nothing else interrupts. People walking into the room and TV audio must
+  never stop her.
+
+### 15.2 The system before this change (Verified, file:line at 57e57d2)
+
+- Only "continue" resumed: `docker-compose.yml:27-28` set
+  `SPEAK_HOLD_PHRASE: "hold on"` and `SPEAK_RESUME_PHRASE: "continue"`, and
+  `parse_phrases` (`speak_telegram_daemon.py:192-202`) mapped exactly one
+  phrase to each command.
+- A command is the whole utterance: `classify`
+  (`speak_telegram_daemon.py:782-786`) is Whisper, then an exact lookup of
+  the normalized transcript in the phrase table. An utterance is a candidate
+  only after 0.8 s of non-speech and only when 0.3 to 2.0 s long
+  (`speak_telegram.py:73-76`); anything else is dropped untranscribed.
+- The watch acted on one command per state: `_Watcher` took a single
+  `accept` string and acted when `c.phrase == self.accept`
+  (`speak_telegram.py:183-187, 270`); `_speak` passed `CMD_HOLD` while
+  playing and `CMD_RESUME` while held (`speak_telegram_daemon.py:788-828`).
+- **There was no speaker-identity gate on the phrases.** Nothing in
+  `classify` or `_Watcher` consults the voiceprint. A gate could not work on
+  them as built: the speaker check needs at least 2.0 s of speech
+  (`MIN_VERIFY_SECONDS`, `speak_speakers.py:80`), and a command utterance is
+  at most 2.0 s (about 1 s in practice), so every phrase would score "too
+  short".
+- Release 3 of docs/DESIGN_INTERRUPT.md ("pause": cut, then listen) was
+  designed and never built. This section replaces it.
+
+### 15.3 Builder decisions (made to implement 15.1)
+
+- **Settings.** `SPEAK_RESUME_PHRASE` becomes `SPEAK_RESUME_PHRASES`, a
+  comma-separated list ("go ahead, continue, proceed"), and
+  `SPEAK_INTERRUPT_PHRASE` ("let me interrupt") is added. All are required,
+  with no defaults. Startup refuses a phrase with no letters or digits and
+  any two phrases, of any setting, that normalize alike.
+- **What each state acts on.** `accept` becomes a set
+  (`speak_protocol.ACCEPT_PLAYING` = hold or interrupt;
+  `ACCEPT_HELD` = resume or interrupt). A resume phrase while playing, or
+  "hold on" while held, does nothing, as before.
+- **The speaker gate.** None, as before (15.2 says why one cannot work on a
+  one-second phrase). What keeps room voices and the TV from stopping her is
+  the existing candidate rule: only an exact whole-utterance match, said
+  alone after a pause, acts. Ordinary speech, a phrase run into a sentence,
+  or one without a pause before it never does. Another voice that says an
+  exact phrase alone after a pause would act; that is accepted, and stated in
+  the tool descriptions.
+- **The interrupt.** `_speak` returns at once with the interruption
+  `{command: "interrupted", cut_index, sentence_count, cut_sentence,
+  unspoken}`, the expired hold's shape. When every sentence had already been
+  sent, `cut_index` and `cut_sentence` are null and `unspoken` is "", and he
+  still gets the turn.
+- **The listen after it.** converse listens with its own parameters; speak
+  and enrol_voice, which have none, use listen's defaults
+  (`proto.LISTEN_*`: 120 s, 2.0 s, 45 s). The words are labelled
+  (speaker, mood) like any reply. enrol_voice enrols nothing. If he says
+  nothing within the start timeout, the reply has the interruption and no
+  "text", so the unsaid text is still returned; the client tells the
+  session to listen() again.
+- **The floor.** After an interrupt the session keeps the floor and the call
+  stays up, even for a speak (no yield, no sign-off hang-up): he has the
+  turn, and the session answers him with converse().
+- **Errors.** An op that fails after the interrupt (a call drop, a
+  transcription failure) carries `the owner had interrupted, not spoken:
+  '<unspoken>'` in its error message.
+- **The result the session reads.**
+  ```
+  [interrupted by the owner; he has the turn]   (or "... during a 12s hold; ...")
+  cut off in sentence 3 of 5: "<the cut sentence>"
+  not spoken (from the cut sentence): "<everything not said>"
+  [speaker: Frank]
+  [mood: ...]
+  <his words>
+  (audio: telegram)
+  ```
+  The MCP server instructions and the speak, converse and enrol_voice tool
+  descriptions describe it.
+- **Protocol.** `PROTOCOL_VERSION` stays 4: the request shape is unchanged.
+  A client older than this change raises "speak daemon sent an unknown
+  interruption: {...}" on an interrupt, and that message includes the
+  unspoken text. Restarting the session loads the new client.

@@ -83,14 +83,16 @@ been run.
 
 - While `speak`/`converse` plays, the daemon watches the owner's audio
   (Silero VAD; Whisper only on candidates). "hold on" (`SPEAK_HOLD_PHRASE`)
-  cuts the speech at once and holds in silence; "continue"
-  (`SPEAK_RESUME_PHRASE`) restarts the sentence she was cut off in, from its
-  start, without re-synthesizing. No names in the phrases.
+  cuts the speech at once and holds in silence; "go ahead", "continue" or
+  "proceed" (`SPEAK_RESUME_PHRASES`, DECISION (Frank, 2026-12-02): all three)
+  restarts the sentence she was cut off in, from its start, without
+  re-synthesizing. No names in the phrases.
 - A command counts only as the **whole** utterance (exact match after
   lowercasing and turning punctuation into spaces), 0.3 to 2.0 s long, after
   at least 0.8 s of non-speech, ending with 0.4 s of silence. Longer or
   run-on speech is dropped without Whisper. "hold on" acts only while
-  playing, "continue" only while held.
+  playing, a resume phrase only while held, "let me interrupt" in both.
+  There is no voice check on the phrases (design section 15.3).
 - The holds of one op add up to at most `HOLD_MAX_SECONDS` (300 s,
   `speak_protocol.py`). Then the hold has expired: the daemon **hangs up**
   and clears the session's call expectation. The result is
@@ -108,6 +110,26 @@ been run.
   request, and the call is **not** hung up: it stays connected. The client
   closes its socket on cancellation (`_run`); the daemon polls for EOF while
   held (`watch_for(client_left=...)`).
+
+## Let me interrupt (docs/DESIGN_REMOTE_DAEMON.md section 15)
+
+DECISION (Frank, 2026-12-02, about 19:00 PT).
+
+- "let me interrupt" (`SPEAK_INTERRUPT_PHRASE`), said alone while the
+  persona speaks or is held, stops the speech for good. The daemon then
+  listens (converse: its listen parameters; speak and enrol_voice:
+  `proto.LISTEN_*`, listen's defaults) and returns his words with
+  `interruption = {command: "interrupted", cut_index, sentence_count,
+  cut_sentence, unspoken}` (`cut_index`/`cut_sentence` null and `unspoken`
+  "" when every sentence had been sent). No "text" when he said nothing
+  within the start timeout.
+- The client shows `[interrupted by the owner; he has the turn]` (or `...
+  during a Ns hold; ...`), the cut lines in the expired-hold style, then his
+  labelled words.
+- The floor stays with the session, a speak included: no yield, no sign-off
+  hang-up. The call stays up. enrol_voice enrols nothing.
+- An error after the interrupt carries `the owner had interrupted, not
+  spoken: '<unspoken>'` in its message (`_keep_unspoken`).
 - The greeting, the cues and `listen` cannot be held.
 - Wire: the `speak`/`converse` replies gain `held_seconds` (always) and
   `interruption` (`{command: "hold_expired", cut_index, sentence_count,
@@ -815,7 +837,8 @@ the phone has signal.
 | `SPEAK_LANGUAGE` | `en` | Whisper language |
 | `SPEAK_QUIET_HOURS` | `22:00-07:00` | No-call window, may wrap midnight. Validated at startup |
 | `SPEAK_HOLD_PHRASE` | `hold on` | Holds the speech mid-sentence. Matched as the whole normalized utterance |
-| `SPEAK_RESUME_PHRASE` | `continue` | Resumes a hold. Startup refuses a phrase with no letters or digits, or two phrases that normalize alike |
+| `SPEAK_RESUME_PHRASES` | `go ahead, continue, proceed` | Comma-separated; any one resumes a hold. Startup refuses a phrase with no letters or digits, or two phrases (of any setting) that normalize alike |
+| `SPEAK_INTERRUPT_PHRASE` | `let me interrupt` | Stops the speech for good (playing or held) and listens for the owner (design section 15) |
 | `TZ` | `America/Los_Angeles` | The clock quiet hours use. Resolved with `zoneinfo` at startup (the image has tzdata); an unknown zone stops the daemon |
 
 Models are cached in the `speak_models` volume

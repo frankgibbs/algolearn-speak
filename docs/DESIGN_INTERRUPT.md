@@ -499,6 +499,12 @@ and `converse` docstrings gain a note on the two result forms:
 
 ## 6. Release 3: "pause"
 
+**Superseded (2026-12-02).** Release 3 was never built. Frank decided its
+replacement on a call on 2026-12-02: "let me interrupt" cuts the speech,
+playing or held, and listens, and "go ahead", "continue" and "proceed" all
+resume. The design and build of record are in docs/DESIGN_REMOTE_DAEMON.md
+section 15. The text below is kept as history.
+
 ### 6.1 What changes for the owner
 
 | Owner says | What Angie does | What Claude gets back |

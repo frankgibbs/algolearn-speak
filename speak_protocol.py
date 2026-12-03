@@ -158,7 +158,19 @@ HOLD_MAX_SECONDS = 300.0
 # and the daemon's AudioLock use the same number.
 FLOOR_IDLE_SECONDS = 45.0
 CMD_HOLD, CMD_RESUME = "hold", "resume"
-INTERRUPTION_HOLD_EXPIRED = "hold_expired"
+# "let me interrupt" (DECISION (Frank, 2026-12-02), docs/DESIGN_REMOTE_DAEMON.md section 15): said
+# while the persona speaks or is held, it cuts the speech for good and gives the owner the turn:
+# the ear opens and the reply carries his words with REPLY_INTERRUPTION =
+# {"command": INTERRUPTION_INTERRUPTED, "cut_index" (1-based, null when nothing was left to say),
+# "sentence_count", "cut_sentence" (null likewise), "unspoken" (from the start of the cut sentence;
+# "" when nothing was left)}. Its "text" is absent when he said nothing within the start timeout.
+CMD_INTERRUPT = "interrupt"
+ACCEPT_PLAYING = frozenset({CMD_HOLD, CMD_INTERRUPT})   # the commands a watch acts on while the speech plays
+ACCEPT_HELD = frozenset({CMD_RESUME, CMD_INTERRUPT})    # ... and while it is held
+INTERRUPTION_HOLD_EXPIRED, INTERRUPTION_INTERRUPTED = "hold_expired", "interrupted"
+# The listen after an interrupt in speak and enrol_voice, which carry no listen parameters: listen's
+# own defaults (the client's listen/converse defaults are these too).
+LISTEN_MAX_SECONDS, LISTEN_SILENCE_SECONDS, LISTEN_START_TIMEOUT_SECONDS = 120.0, 2.0, 45.0
 REPLY_HELD_SECONDS, REPLY_INTERRUPTION = "held_seconds", "interruption"
 # The sign-off hang-up (owner decision 2026-10-28, docs/DESIGN_FLOOR.md): when a speak gives up
 # the floor (the sign-off) and no other tool op is queued, the daemon ends the call, and the

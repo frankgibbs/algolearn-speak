@@ -11,7 +11,8 @@ Telegram call placed by that daemon; there is no local microphone or speaker.
                      transcribes it with Whisper; returns the text
   converse(text)  -> speak, then listen under one lock hold: one call per turn
                      (speak and converse can be held by the owner: "hold on" /
-                     "continue", docs/DESIGN_INTERRUPT.md)
+                     "go ahead", docs/DESIGN_INTERRUPT.md, or cut for his turn:
+                     "let me interrupt", docs/DESIGN_REMOTE_DAEMON.md section 15)
   call(greeting)  -> Telegram voice call to the owner; speak/listen/converse need it
                      connected (docs/DESIGN_TELEGRAM_CALL.md)
   hang_up()       -> end that call
@@ -338,25 +339,50 @@ def _held_prefix(reply: dict) -> str:
     return f"[held {held:.0f}s, then resumed]\n" if held > 0 else ""
 
 
-def _expired_result(reply: dict) -> str:
-    """The result of a speak/converse whose hold expired (the daemon ended the call)."""
+def _cut_lines(i: dict) -> str:
+    """Where the speech was cut and what was not said (an expired hold or an interrupt)."""
+    if i["cut_index"] is None:
+        return "nothing was left unsaid: every sentence had been spoken\n"
+    return (f"cut off in sentence {i['cut_index']} of {i['sentence_count']}: \"{i['cut_sentence']}\"\n"
+            f"not spoken (from the cut sentence): \"{i['unspoken']}\"\n")
+
+
+def _interrupted_result(reply: dict) -> str:
+    """The result after the owner said "let me interrupt" (docs/DESIGN_REMOTE_DAEMON.md section
+    15): the cut, what was not said, then his next words (or that he said nothing)."""
     i = reply[proto.REPLY_INTERRUPTION]
+    held = reply[proto.REPLY_HELD_SECONDS]
+    during = f" during a {held:.0f}s hold" if held > 0 else ""
+    heard = reply["text"] if "text" in reply else (
+        "[he said nothing after interrupting; the call is up: listen() to hear him]")
+    return f"[interrupted by the owner{during}; he has the turn]\n{_cut_lines(i)}{heard}{AUDIO_NOTE}"
+
+
+def _interruption_result(reply: dict) -> str | None:
+    """The whole result (after the lead lines) when the speech was interrupted or its hold
+    expired; None when it played through."""
+    if proto.REPLY_INTERRUPTION not in reply:
+        return None
+    i = reply[proto.REPLY_INTERRUPTION]
+    if i["command"] == proto.INTERRUPTION_INTERRUPTED:
+        return _interrupted_result(reply)
     if i["command"] != proto.INTERRUPTION_HOLD_EXPIRED:
         raise RuntimeError(f"speak daemon sent an unknown interruption: {i!r}")
     return (f"[hold expired after {reply[proto.REPLY_HELD_SECONDS]:.0f}s; the call was ended]\n"
-            f"cut off in sentence {i['cut_index']} of {i['sentence_count']}: \"{i['cut_sentence']}\"\n"
-            f"not spoken (from the cut sentence): \"{i['unspoken']}\"{AUDIO_NOTE}")
+            f"{_cut_lines(i).rstrip(chr(10))}{AUDIO_NOTE}")
 
 
 def _speak_result(reply: dict) -> str:
-    if proto.REPLY_INTERRUPTION in reply:
-        return _lead(reply) + _expired_result(reply)
+    cut = _interruption_result(reply)
+    if cut is not None:
+        return _lead(reply) + cut
     return f"{_lead(reply)}{_held_prefix(reply)}spoke for {reply['seconds']:.1f}s{_ended_line(reply)}{AUDIO_NOTE}"
 
 
 def _converse_result(reply: dict) -> str:
-    if proto.REPLY_INTERRUPTION in reply:
-        return _lead(reply) + _expired_result(reply)
+    cut = _interruption_result(reply)
+    if cut is not None:
+        return _lead(reply) + cut
     return f"{_lead(reply)}{_held_prefix(reply)}{reply['text']}{AUDIO_NOTE}"
 
 
@@ -364,9 +390,14 @@ def _listen_result(reply: dict) -> str:
     return f"{_lead(reply)}{reply['text']}"
 
 
+def _interrupt_listen_budget() -> float:
+    """The listen speak and enrol_voice run after "let me interrupt" (listen's defaults)."""
+    return _listen_budget(proto.LISTEN_MAX_SECONDS, proto.LISTEN_START_TIMEOUT_SECONDS)
+
+
 def _speak_sync(text: str) -> str:
     reply = _request(proto.OP_SPEAK, {"text": text, "expect_generation": _current_generation()},
-                     _speak_budget(text) + _announce_budget())
+                     _speak_budget(text) + _interrupt_listen_budget() + _announce_budget())
     return _speak_result(reply)
 
 
@@ -401,8 +432,9 @@ def _call_sync(greeting: str, override_quiet_hours: bool, max_seconds: float, si
 
 
 def _enrol_voice_result(reply: dict) -> str:
-    if proto.REPLY_INTERRUPTION in reply:
-        return _lead(reply) + _expired_result(reply)
+    cut = _interruption_result(reply)
+    if cut is not None:
+        return _lead(reply) + cut
     v = reply["voiceprint"]
     return (f"{_lead(reply)}{_held_prefix(reply)}enrolled: {v['speech_seconds']:g}s of speech in {v['windows']} "
             f"windows, self-consistency {v['self_scores']}, at {v['enrolled_at']}\n"
@@ -410,7 +442,8 @@ def _enrol_voice_result(reply: dict) -> str:
 
 
 def _enrol_voice_sync(text: str) -> str:
-    budget = (_speak_budget(text) + _listen_budget(proto.ENROL_MAX_SECONDS, proto.ENROL_START_TIMEOUT_SECONDS)
+    budget = (_speak_budget(text) + max(_listen_budget(proto.ENROL_MAX_SECONDS, proto.ENROL_START_TIMEOUT_SECONDS),
+                                        _interrupt_listen_budget())
               + _announce_budget())
     reply = _request(proto.OP_ENROL_VOICE, {"text": text, "expect_generation": _current_generation()}, budget)
     return _enrol_voice_result(reply)
@@ -556,9 +589,10 @@ Speaking:
   don't re-check him on that call.
 - Go straight into the answer, never "heard you" or a restatement. Once he lets you
   go, hand the work to agents.
-- "[held Ns, then resumed]": all was said. "[hold expired ...; the call was ended]":
-  the reply was NOT finished and converse did not listen; keep the "not spoken" text
-  and come back with it after an hour, by timer. Never speak "hold on" or "continue" as a sentence by itself.
+- "[held Ns, then resumed]": all was said. "[hold expired ...]": unfinished, call
+  ended; bring the "not spoken" text back in an hour, by timer.
+- "[interrupted by the owner...]": his words follow; converse() to answer; keep the
+  "not spoken" text. Never say a command phrase alone.
 - A call seems off (silence, drops): without asking, set_call_debug(True), place a test
   call, read call_debug(), instrument rather than retry blind; debug off once calls
   work.
@@ -630,17 +664,39 @@ def _doc(doc: str):
 
 _HOLD_NOTE = """
     Hold: while the speech plays, the owner saying "hold on" by itself stops it at once
-    and holds (silence); "continue" restarts the sentence that was cut off and finishes.
-    The result then starts with "[held Ns, then resumed]" and is otherwise the normal
-    result. If no "continue" comes within 300 s (holds of one call added up), the daemon
-    ENDS THE CALL and the result is:
+    and holds (silence); "go ahead", "continue" or "proceed" restarts the sentence that
+    was cut off and finishes. The result then starts with "[held Ns, then resumed]" and
+    is otherwise the normal result. If no resume comes within 300 s (holds of one call
+    added up), the daemon ENDS THE CALL and the result is:
       [hold expired after 300s; the call was ended]
       cut off in sentence 3 of 5: "<the cut sentence>"
       not spoken (from the cut sentence): "<everything not said>"
       (audio: telegram)
     The reply was not finished (and converse did not listen). Do not call back right
-    away; keep the unspoken text and bring it up later. Never speak "hold on" or
-    "continue" as a sentence by itself.
+    away; keep the unspoken text and bring it up later.
+
+    Interrupt (owner decision 2026-12-02): "let me interrupt" by itself, while the speech
+    plays or is held, stops it for good and gives the owner the turn: the daemon listens
+    (this tool's listen parameters; listen()'s defaults for speak and enrol_voice) and the
+    result is:
+      [interrupted by the owner; he has the turn]     (or "... during a 12s hold; ...")
+      cut off in sentence 3 of 5: "<the cut sentence>"
+      not spoken (from the cut sentence): "<everything not said>"
+      [speaker: Frank]
+      [mood: ...]
+      <his words>
+      (audio: telegram)
+    When every sentence had been spoken, the two cut lines are one line, "nothing was left
+    unsaid: every sentence had been spoken". When he said nothing within the start timeout,
+    his words are "[he said nothing after interrupting; the call is up: listen() to hear
+    him]". The floor stays with you, even after a speak() sign-off, and the call is not
+    ended: answer him with converse(). Keep the unspoken text; it is your interrupted
+    thought, to bring back only if it still matters after what he says. If the op fails
+    after the interrupt, its error ends with "the owner had interrupted, not spoken: ...".
+    Only these exact phrases, each said alone after a pause, act; any other speech
+    (people in the room, the TV) never stops the speech. There is no voice check on the
+    phrases, so another voice saying one alone would act too. Never say a command phrase
+    as a sentence by itself.
 """
 
 
@@ -724,7 +780,8 @@ async def speak(text: str) -> str:
 
     listen() keeps the floor.
 """ + _SPEAKER_NOTE + _QUEUE_NOTE + _CALL_NOTE)
-async def listen(max_seconds: float = 120.0, silence_seconds: float = 2.0, start_timeout_seconds: float = 45.0) -> str:
+async def listen(max_seconds: float = proto.LISTEN_MAX_SECONDS, silence_seconds: float = proto.LISTEN_SILENCE_SECONDS,
+                 start_timeout_seconds: float = proto.LISTEN_START_TIMEOUT_SECONDS) -> str:
     text = await _run(_listen_sync, max_seconds, silence_seconds, start_timeout_seconds)
     return text + AUDIO_NOTE
 
@@ -745,7 +802,9 @@ async def listen(max_seconds: float = 120.0, silence_seconds: float = 2.0, start
     text instead or call(). If it returns "Telegram call ended during ..." or "needs a
     connected Telegram call", call() back.
 """ + _SPEAKER_NOTE + _HOLD_NOTE + _QUEUE_NOTE + _CALL_NOTE)
-async def converse(text: str, max_seconds: float = 120.0, silence_seconds: float = 2.0, start_timeout_seconds: float = 45.0) -> str:
+async def converse(text: str, max_seconds: float = proto.LISTEN_MAX_SECONDS,
+                   silence_seconds: float = proto.LISTEN_SILENCE_SECONDS,
+                   start_timeout_seconds: float = proto.LISTEN_START_TIMEOUT_SECONDS) -> str:
     return await _run(_converse_sync, text, max_seconds, silence_seconds, start_timeout_seconds)
 
 

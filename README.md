@@ -97,11 +97,11 @@ own line. The tools that use the call are serialized through one first-come,
 first-served lock in the daemon, shared by every Claude Code session on every
 computer: a second caller waits its turn and is never rejected.
 
-## Hold on / continue
+## Hold on / go ahead / let me interrupt
 
 While Angie is speaking (`speak`, or the speech half of `converse`), pause
 briefly and say **"hold on"** by itself: she stops at once and waits in
-silence. Say **"continue"** by itself: she starts again at the beginning of
+silence. Say **"go ahead"**, **"continue"** or **"proceed"** by itself: she starts again at the beginning of
 the sentence she was cut off in. Anything else you say while she speaks or
 waits changes nothing; a phrase run into a sentence ("hold on, honey") or
 said without a pause before it does not count.
@@ -112,8 +112,13 @@ said without a pause before it does not count.
   was ended]` with the sentence she was cut off in and the text not spoken.
   `converse` does not listen in that case.
 - While a reply is held, other sessions' requests wait in the queue.
+- Say **"let me interrupt"** by itself, while she speaks or while she is
+  held: she stops for good and listens to you (high beep). Claude gets your
+  words with the sentence she was cut off in and the text she did not say,
+  so the thought is not lost. Nothing else interrupts her: other voices and
+  the TV only count if they say one of these phrases alone after a pause.
 - The phrases are daemon settings (`SPEAK_HOLD_PHRASE`,
-  `SPEAK_RESUME_PHRASE`). The greeting, the beeps and `listen` cannot be
+  `SPEAK_RESUME_PHRASES`, `SPEAK_INTERRUPT_PHRASE`). The greeting, the beeps and `listen` cannot be
   held. Design: [docs/DESIGN_INTERRUPT.md](docs/DESIGN_INTERRUPT.md)
   (Release 2).
 
@@ -146,7 +151,8 @@ Daemon: set in `docker-compose.yml`'s `environment`, all required:
 `af_*`/`am_*` American, `bf_*`/`bm_*` British), `SPEAK_SPEED` (`1.0`),
 `SPEAK_WHISPER_MODEL` (`large-v3-turbo`), `SPEAK_LANGUAGE` (`en`),
 `SPEAK_QUIET_HOURS` (`22:00-07:00`), `SPEAK_HOLD_PHRASE` (`hold on`),
-`SPEAK_RESUME_PHRASE` (`continue`), and
+`SPEAK_RESUME_PHRASES` (`go ahead, continue, proceed`),
+`SPEAK_INTERRUPT_PHRASE` (`let me interrupt`), and
 `TZ`, the clock the quiet hours use.
 
 ## Troubleshooting
