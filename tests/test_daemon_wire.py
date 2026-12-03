@@ -360,6 +360,9 @@ class TurnLink:
     def play(self, audio, rate, speech_from=None, pulse_colour=None) -> None:
         self.log.append(("play", len(audio)))
 
+    def queue_cue(self, audio, rate) -> None:
+        self.log.append(("play", len(audio)))
+
     def play_watched(self, segments, rate, classify, accept, pulse_colour):
         n = sum(len(a) for _tag, a in segments)
         self.log.append("speech")

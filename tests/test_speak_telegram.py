@@ -12,6 +12,7 @@ import asyncio
 import os
 import shutil
 import sys
+import re
 import tempfile
 import threading
 import time
@@ -176,14 +177,17 @@ class FakePulse:
 
 
 class StubVAD:
-    """Energy VAD with Silero's event shape: start on the first loud block, end after `silence` quiet seconds."""
+    """Energy VAD with Silero's event shape: start on the first loud block, end after `silence`
+    quiet seconds; silence() as _SileroVad's (the quiet run's first sample and its samples)."""
 
     def __init__(self, silence_seconds: float):
         self.need = max(1, int(silence_seconds * tg.VAD_RATE / tg.VAD_BLOCK))
         self.speaking = False
         self.quiet = 0
+        self.sample = 0
 
     def __call__(self, block):
+        self.sample += len(block)
         loud = float(np.sqrt(np.mean(block ** 2))) > 0.02
         if loud and not self.speaking:
             self.speaking = True
@@ -191,10 +195,17 @@ class StubVAD:
             return {"start": 0}
         if self.speaking:
             self.quiet = 0 if loud else self.quiet + 1
-            if self.quiet >= self.need:
+            if self.quiet > self.need:
                 self.speaking = False
+                self.quiet = 0
                 return {"end": 0}
         return None
+
+    def silence(self):
+        if not self.speaking or not self.quiet:
+            return None
+        began = self.sample - (self.quiet - 1) * tg.VAD_BLOCK   # Silero: the first quiet block counts 0
+        return began, self.sample - began
 
 
 def speech_frames(seconds: float, loud: bool = True) -> list[bytes]:
@@ -730,6 +741,47 @@ class TestRecord(LinkCase):
     def test_nobody_speaks(self):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
         self.assertIs(self.link.record(10, 0.3, 0.3, None, 24000), tg.TIMEOUT)
+
+    def test_the_capture_line_reports_speech_and_silence(self):
+        self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        result = {}
+        with self.assertLogs("speak.telegram", "INFO") as logs:
+            t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(10, 0.6, 5, None, 24000)))
+            t.start()
+            self.wait_until(lambda: self.link._listening)
+            self.push_incoming(speech_frames(0.2, loud=False) + speech_frames(1.0) + speech_frames(1.0, loud=False))
+            t.join(5)
+            self.assertFalse(t.is_alive())
+        line = next(m for m in logs.output if "capture:" in m)
+        m = re.search(r"capture: ([\d.]+)s of speech, first speech ([\d.]+)s after the ear opened, "
+                      r"ended after ([\d.]+)s of silence \(silence_seconds 0.6\)", line)
+        self.assertIsNotNone(m, line)
+        speech, first, silence = map(float, m.groups())
+        self.assertAlmostEqual(speech, 1.0, delta=0.1)
+        self.assertAlmostEqual(first, 0.2, delta=0.1)
+        self.assertAlmostEqual(silence, 0.6, delta=0.1)
+
+    def test_silero_silence_reads_the_iterators_quiet_run(self):
+        class It:
+            triggered, temp_end, current_sample = True, 1024, 4096
+        vad = tg._SileroVad(It())
+        self.assertEqual(vad.silence(), (1024, 3072))
+        It.temp_end = 0
+        self.assertIsNone(vad.silence())
+        It.temp_end, It.triggered = 1024, False
+        self.assertIsNone(vad.silence())
+
+    def test_queue_cue_returns_before_the_cue_has_played(self):
+        self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        cue = np.full(24000, 0.5, dtype=np.float32)   # 1 s
+        t0 = time.monotonic()
+        self.link.queue_cue(cue, 24000)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.wait_until(lambda: sum(f != bytes(tg.FRAME_BYTES) for f in self.calls.frames) >= 90)
+
+    def test_queue_cue_without_a_call_raises(self):
+        with self.assertRaises(tg.CallEnded):
+            self.link.queue_cue(np.zeros(100, dtype=np.float32), 24000)
 
     def test_hang_up_during_listen_raises(self):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")

@@ -1705,14 +1705,6 @@ measured properties of the system.
   the rest 0. No label other than neutral or calm is over 25%, so the 13.3
   thresholds stand unchanged.
 
-- **Deploy (2026-12-02 18:55 PT, commit 9166aa0):** the daemon loaded the
-  baseline (31 clips) and the model. Load-time timing on GPU0, 20 passes on 2
-  to 30 s of noise: p50 32 ms, p95 111 ms, max 137 ms. That p95 is over the
-  100 ms target; the slow passes are the 18 to 30 s lengths (2 to 3 windows).
-  Live `mood_ms` on real replies is not yet measured. torch on GPU0: 1567 MiB
-  allocated, 4190 MiB reserved. nvidia-smi GPU0: 8225 / 12288 MiB (was 5431
-  MiB before the mood model).
-
 **Builder decisions (release 1).**
 - The scored span is the one a reply clip keeps: from the later of the 0.5 s
   pre-roll and the first worded Whisper segment, to the end of the last. Speech
@@ -1740,8 +1732,11 @@ measured properties of the system.
 ### 14.1 What the owner asked
 
 Frank wants calls to feel more fluid (2026-12-02). This section measures each
-stage of one conversational turn and ranks the changes by seconds saved. It is
-a measurement and a recommendation; nothing here is built yet.
+stage of one conversational turn and ranks the changes by seconds saved.
+14.2-14.7 are the measurement and the recommendation. 14.8 is what was built
+from them: the changes the owner does not hear (the chime not waited for, the
+two log lines), and early Whisper, built and held. The silence wait (rule 2 of 14.7) is
+unchanged: its length is the owner's decision.
 
 ### 14.2 Data (Verified)
 
@@ -1889,3 +1884,46 @@ Not ranked:
 - Playback (median 22.9 s per reply against Frank's median 4.9 s capture) is
   listening time, not wait time. Shorter replies shorten the turn but, by
   the r = 0.09 above, do not speed Claude's part.
+
+### 14.8 Built (2026-12-02): the chime queued, two log lines; early Whisper held
+
+Only the changes the owner does not hear. The silence wait stays 2.0 s and
+fixed; a shorter or adaptive wait (rule 2 of 14.7) needs the owner's
+decision.
+
+**Deployed.**
+- **The captured chime is queued, not waited for.** `_listen`
+  (speak_telegram_daemon.py) queues it with `TelegramLink.queue_cue`
+  (speak_telegram.py), which returns once the cue is queued, and scores the
+  speaker at once; whatever plays next queues behind it. A cue that cannot be
+  queued on a connected call still raises; on a call that has just dropped
+  it is skipped as before (`_after_capture`). `enrol_voice` still waits for
+  its chime. Expected saving about 0.24 s per turn.
+- **The two log lines of 14.6.** At the end-of-speech return:
+  "capture: Xs of speech, first speech Ys after the ear opened, ended after
+  Zs of silence (silence_seconds S)" (audio time; speech runs from the VAD's
+  start event to the start of the final silence, read from Silero's
+  `temp_end` through `_SileroVad.silence()`). After the reply is sent:
+  "OP from PEER: reply sent, Ts after started". The MCP-hop field of 14.6 is
+  not built.
+- Measuring after deploy: the "Whisper-end to reply-ready" time is 14.4's
+  "(b) end to reply ready", the gap from the "listen: ..." Whisper line to
+  the listen's last log line.
+
+**Built, reviewed and held: early Whisper (rule 3 of 14.7).** The code is in
+`docs/patches/early-whisper.patch` (applies on top of this release; 588
+tests pass with it). It starts Whisper on the capture so far 1.0 s into the
+2.0 s silence wait (3.0 s into the 4.0 s enrol wait), uses that transcript
+when the silence runs on to the end event, drops it when speech resumes
+(cancelling a run not yet started), and on a failed capture waits for the
+run so no Whisper outlives the audio lock. Expected saving about 0.6 s per
+turn. An independent review found no blockers.
+
+Why it is held: Whisper would read the capture less the last 1.0 s of the
+silence wait, and that second is not always empty. Silero has a quiet band:
+a block scored from 0.35 up to the 0.5 threshold neither ends the silence nor
+counts as speech. So a soft trailing word in that last second (for example
+"...yeah, do that" said quietly), or one scored below 0.35, which Whisper
+hears today, would be missing from the transcript. That breaks the owner's
+condition that the transcript stay the same, so early Whisper ships only on
+his decision, which is recorded here once made.

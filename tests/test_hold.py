@@ -519,6 +519,9 @@ class ScriptedLink:
     def play(self, audio, rate, speech_from=None, pulse_colour=None) -> None:
         self.log.append(("cue",))
 
+    def queue_cue(self, audio, rate) -> None:
+        self.log.append(("cue",))
+
     def hang_up(self) -> str:
         self.log.append(("hang_up",))
         if self.fail_hang_up is not None:

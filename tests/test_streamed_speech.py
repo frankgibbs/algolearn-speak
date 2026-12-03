@@ -90,6 +90,13 @@ class FakeLink:
         if self.fail_play:
             raise RuntimeError("playback failed on a connected call")
 
+    def queue_cue(self, audio, rate) -> None:   # the captured chime: queued, not waited for (design 14.8)
+        self.log.append(("queue_cue", len(audio)))
+        if self._state != tg.CONNECTED:
+            raise tg.CallEnded("the Telegram call ended before the cue was queued")
+        if self.fail_play:
+            raise RuntimeError("queueing failed on a connected call")
+
     def play_watched(self, segments, rate, classify, accept, pulse_colour) -> tg.PlayOutcome:
         self.log.append(("stream_begin",))
         self.watched_colour = pulse_colour
@@ -160,7 +167,7 @@ class ServiceCase(unittest.TestCase):
         self.assertLess(names.index("stream_done"), names.index("record"))
         self.assertLess(names.index("record"), names.index("transcribe"))
         self.assertEqual(names.count("stream_done"), 1)   # the speech only: no spoken ack
-        self.assertEqual(self.log[-2:], [("transcribe",), ("play", CHIME)])   # chime only after Whisper
+        self.assertEqual(self.log[-2:], [("transcribe",), ("queue_cue", CHIME)])   # chime only after Whisper
 
     def test_greeting_is_one_whole_synthesis(self):
         self.link._state = tg.NONE
@@ -266,30 +273,30 @@ class ListenCues(ServiceCase):
     def test_listen_plays_the_ear_open_cue_then_transcribes_then_chimes(self):
         result = self.svc.listen(self.sess, 120, 2.0, 45)
         self.assertEqual(result, {"text": HEARD})
-        self.assertEqual(self.log, [("record", EAR_OPEN), ("transcribe",), ("play", CHIME)])
+        self.assertEqual(self.log, [("record", EAR_OPEN), ("transcribe",), ("queue_cue", CHIME)])
 
     def test_converse_chimes_only_after_whisper(self):
         self.svc.converse(self.sess, "One. Two.", 120, 2.0, 45, NEVER_LEFT)
         after = self.log[self.names().index("record") + 1:]
-        self.assertEqual(after, [("transcribe",), ("play", CHIME)])
+        self.assertEqual(after, [("transcribe",), ("queue_cue", CHIME)])
         self.assertEqual(self.names().count("stream_done"), 1)   # no spoken ack
 
     def test_call_listen_chimes_only_after_whisper(self):
         self.link._state = tg.NONE
         result = self.svc.call(self.sess, "Hi Frank, it's Angie. Calling about the build.", True, 120, 2.0, 45)
         self.assertEqual(result, {"outcome": tg.ANSWERED, "text": HEARD})
-        self.assertEqual(self.log[-3:], [("record", EAR_OPEN), ("transcribe",), ("play", CHIME)])
+        self.assertEqual(self.log[-3:], [("record", EAR_OPEN), ("transcribe",), ("queue_cue", CHIME)])
         self.assertNotIn("stream_begin", self.names())
 
     def test_a_drop_right_after_the_capture_still_reports_the_words(self):
         self.link.drop_after_record = True
         with self.assertRaisesRegex(d.CallEndedError, "transcript before the drop: '\\[speaker: Frank\\]\\\\n\\[mood: neutral .*\\]\\\\nhi Angie'"):
             self.svc.listen(self.sess, 120, 2.0, 45)
-        self.assertEqual(self.log, [("record", EAR_OPEN), ("transcribe",), ("play", CHIME)])
+        self.assertEqual(self.log, [("record", EAR_OPEN), ("transcribe",), ("queue_cue", CHIME)])
 
     def test_a_chime_failure_on_a_connected_call_raises(self):
         self.link.fail_play = True
-        with self.assertRaisesRegex(RuntimeError, "playback failed on a connected call"):
+        with self.assertRaisesRegex(RuntimeError, "queueing failed on a connected call"):
             self.svc.listen(self.sess, 120, 2.0, 45)
 
     def test_no_speech_plays_the_timeout_beep_and_raises(self):
@@ -297,7 +304,7 @@ class ListenCues(ServiceCase):
         with self.assertRaises(d.NoSpeech):
             self.svc.listen(self.sess, 120, 2.0, 45)
         self.assertEqual(self.names(), ["record", "play"])
-        self.assertNotEqual(self.log[1], ("play", CHIME))
+        self.assertNotEqual(self.log[1], ("queue_cue", CHIME))
         self.assertNotIn("transcribe", self.names())
 
     def test_the_daemon_does_not_require_an_ack_setting(self):

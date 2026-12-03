@@ -398,16 +398,35 @@ def preload_silero_vad() -> None:
         _silero_model = load_silero_vad()
 
 
-def silero_vad_factory(silence_seconds: float):
+class _SileroVad:
+    """One VADIterator: called per 32 ms block, it returns Silero's start/end event or None."""
+
+    def __init__(self, it) -> None:
+        self._it = it
+
+    def __call__(self, block: np.ndarray):
+        import torch
+
+        return self._it(torch.from_numpy(block.copy()), return_seconds=False)
+
+    def silence(self) -> tuple[int, int] | None:
+        """The silence after speech that the end event counts (VADIterator.temp_end): (the
+        sample it began at, its samples so far), samples counted from the first block fed.
+        None outside one. A block at or above the threshold ends it (the sample resets)."""
+        it = self._it
+        if not it.triggered or not it.temp_end:
+            return None
+        return int(it.temp_end), int(it.current_sample - it.temp_end)
+
+
+def silero_vad_factory(silence_seconds: float) -> _SileroVad:
     """A Silero VADIterator (threshold 0.5, 16 kHz; model from preload_silero_vad)."""
-    import torch
     from silero_vad import VADIterator
 
     if _silero_model is None:
         raise RuntimeError("Silero model not loaded: preload_silero_vad() runs in TelegramLink.start()")
-    vad = VADIterator(_silero_model, threshold=0.5, sampling_rate=VAD_RATE,
-                      min_silence_duration_ms=int(silence_seconds * 1000), speech_pad_ms=300)
-    return lambda block: vad(torch.from_numpy(block.copy()), return_seconds=False)
+    return _SileroVad(VADIterator(_silero_model, threshold=0.5, sampling_rate=VAD_RATE,
+                                  min_silence_duration_ms=int(silence_seconds * 1000), speech_pad_ms=300))
 
 
 # ------------------------------------------------------------------ voice pulse (case lights)
@@ -1238,6 +1257,18 @@ class TelegramLink:
         self._run(self._play(pcm, skip, pulse_colour), len(pcm) / (FRAME_BYTES * 100) + 30.0,
                   "playing audio into the call")
 
+    def queue_cue(self, audio: np.ndarray, rate: int) -> None:
+        """Queue a short cue on the call and return at once, without waiting for it to play
+        (the captured chime, docs/DESIGN_REMOTE_DAEMON.md 14.8: the speaker check runs while it
+        plays). Audio queued after it plays after it. Raises CallEnded."""
+        self._run(self._queue_cue(to_call_pcm(audio, rate)), STREAM_STEP_TIMEOUT, "queueing a cue")
+
+    async def _queue_cue(self, pcm: bytes) -> None:
+        self._require_pump()
+        self._drained.clear()
+        self._outgoing.extend(pcm)
+        self._event("playback_queued", audio_ms=len(pcm) // FRAME_BYTES * 10)
+
     async def _play(self, pcm: bytes, pulse_skip: int | None, pulse_colour: str | None) -> None:
         self._require_pump()
         self._lag_max, self._lag_stalls = 0.0, 0
@@ -1580,9 +1611,13 @@ class TelegramLink:
             self._listening = False
 
     def _capture(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float):
-        feed = _VadFeed(self._vad_factory(silence_seconds))
+        vad = self._vad_factory(silence_seconds)
+        feed = _VadFeed(vad)
         blocks: list[np.ndarray] = []
         speaking = False
+        fed = 0                         # samples given to the VAD, its own count
+        speech_at = 0                   # fed when the start event came
+        quiet: tuple[int, int] | None = None   # vad.silence() after the previous block
         t_open = time.monotonic()
         while True:
             if self._ended.is_set():
@@ -1593,12 +1628,20 @@ class TelegramLink:
                 raw = None
             for block, event in (feed.blocks(raw) if raw is not None else ()):
                 blocks.append(block)
+                fed += len(block)
                 if event and "start" in event and not speaking:
                     speaking = True
+                    speech_at = fed
                     t_speech = time.monotonic()
                     blocks = blocks[-int(PRE_ROLL_SECONDS * VAD_RATE / VAD_BLOCK):]
                 if event and "end" in event and speaking:
+                    if quiet is None:   # the VAD ended speech outside a silence it reported
+                        raise RuntimeError("the VAD ended speech without a silence before it")
+                    log.info("capture: %.2fs of speech, first speech %.2fs after the ear opened, ended after "
+                             "%.2fs of silence (silence_seconds %.1f)", (quiet[0] - speech_at) / VAD_RATE,
+                             speech_at / VAD_RATE, (fed - quiet[0]) / VAD_RATE, silence_seconds)
                     return np.concatenate(blocks)
+                quiet = vad.silence() if speaking else None
             elapsed = time.monotonic() - t_open
             if not speaking and elapsed > start_timeout_seconds:
                 return TIMEOUT

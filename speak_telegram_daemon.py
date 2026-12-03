@@ -890,12 +890,13 @@ class SpeakService:
         heard you" (it is distinct from the ear-open beep). Whisper never overlaps outgoing
         audio: record() returns only after the ear-open beep has played and the capture is
         done, nothing is queued before Whisper finishes, and the chime is queued only after.
-        The speaker check runs while the chime plays. A call that ends right after the
+        The chime is queued, not waited for (design 14.8), so the speaker check runs while it plays. A call that ends right after the
         capture still has its words transcribed and labelled: the chime's failure on that
         dropped call is skipped (_after_capture) and guard_call then raises "call ended" with
         the transcript."""
         audio, segments, text = self._capture(max_seconds, silence_seconds, start_timeout_seconds)
-        self._after_capture(lambda: self.link.play(chime_pcm(), TTS_RATE))   # captured
+        # Queued, not waited for (design 14.8): the speaker check runs while it plays.
+        self._after_capture(lambda: self.link.queue_cue(chime_pcm(), TTS_RATE))   # captured
         t0 = time.time()
         voiceprint, why = self.voiceprints.current()
         call = self.key(self.link.info()["generation"])
@@ -1293,6 +1294,7 @@ class _Handler(socketserver.BaseRequestHandler):
             self._send(peer, _error_reply(ValueError(f"unknown op {op!r}")))
             return
         restart_reason: str | None = None
+        t_started: float | None = None
         # validated above; the floor orders the queue by it; the probe lets a sign-off skip a departed client
         daemon.lock.acquire(op, peer, _speaker(req), lambda: _peer_left(self.request))
         try:
@@ -1309,6 +1311,7 @@ class _Handler(socketserver.BaseRequestHandler):
                     log.warning("%s from %s: the client left while queued (%s); skipped", op, peer, e)
                     return
                 log.info("%s from %s: started", op, peer)
+                t_started = time.time()
                 reply = daemon.run_locked(op, req, lambda: _peer_left(self.request))
                 if op == proto.OP_CALL and reply.get("ok") and proto.is_audio_failure(reply["outcome"]):
                     restart_reason = reply["outcome"]
@@ -1316,18 +1319,22 @@ class _Handler(socketserver.BaseRequestHandler):
                     daemon.lock.close()    # and every queued op reaches its refusal at once
         finally:
             daemon.lock.release()
-        self._send(peer, reply)
+        if self._send(peer, reply) and t_started is not None:
+            log.info("%s from %s: reply sent, %.2fs after started", op, peer, time.time() - t_started)
         if restart_reason is not None:
             daemon.request_restart(restart_reason)   # after the reply: the caller already has its answer
 
-    def _send(self, peer: str, reply: dict) -> None:
+    def _send(self, peer: str, reply: dict) -> bool:
+        """Send `reply`; True once a reply (it, or the error saying it could not be encoded) went out."""
         try:
             proto.send_msg(self.request, reply)
+            return True
         except (TypeError, ValueError) as e:   # a reply that is not JSON: report it, never a bare close
             log.exception("reply to %s could not be encoded", peer)
-            self._send(peer, _error_reply(RuntimeError(f"daemon reply could not be encoded: {e}")))
+            return self._send(peer, _error_reply(RuntimeError(f"daemon reply could not be encoded: {e}")))
         except OSError as e:
             log.warning("could not send the reply to %s: %s", peer, e)
+            return False
 
 
 def _check_protocol(req: dict) -> None:

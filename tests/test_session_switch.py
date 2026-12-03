@@ -49,6 +49,9 @@ class CallLink(ScriptedLink):
             self._state = tg.NONE
             raise RuntimeError("call dropped while playing")
 
+    def queue_cue(self, audio, rate) -> None:
+        self.play(audio, rate)
+
 
 class OthersWaitLock(ServiceLock):
     """Another session always waits behind the op, so a speak's sign-off never ends the call
