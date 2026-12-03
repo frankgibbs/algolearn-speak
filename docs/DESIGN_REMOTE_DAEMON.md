@@ -1610,6 +1610,76 @@ try Qwen3-TTS only if IndexTTS2 is too slow.
   would take more than any one of them is expected to give (judgment, not measured). IndexTTS2 is
   too slow; under the decision above, Qwen3-TTS is the next candidate.
 
+**Measured: Qwen3-TTS speed (2026-12-02, gpuq job
+`speak-tts-bench-qwen3tts-20261202`, client `jaidyn`, pinned to patrick,
+state done).**
+- Variant: `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (revision `0c0e305`,
+  Apache-2.0). It is the only Qwen3-TTS variant that has both a fixed preset
+  speaker and a free-text `instruct` on every call: the 0.6B CustomVoice and
+  the Base (voice-clone) models take no instruction, and VoiceDesign builds
+  the voice from a text description on every call, so its voice is not fixed.
+  Voice: preset speaker `Aiden` (a bench pick, not a decision). Emotion goes in
+  through `instruct`, one per sentence:
+  - neutral: no instruction;
+  - warm: "Speak in a warm, friendly and reassuring tone.";
+  - amused: "Speak with dry amusement, wry and lightly amused, as if holding
+    back a smile."
+- Model files: downloaded from Hugging Face and archived in
+  `comfyui-archive/audio_tts/Qwen3-TTS-12Hz-1.7B-CustomVoice/` on the NAS
+  (md5 verified on the QNAP, `MANIFEST.md5`, `SOURCE.txt`).
+- How it ran: script `bench/qwen3tts_latency.py`, image
+  `registry.home.arpa:5000/speak/qwen3tts-bench:20261202-r1`
+  (`sha256:fd86c4dc…`, from `bench/qwen3tts_latency.Dockerfile`: pytorch
+  2.8.0 cu128, transformers 4.57.3, `qwen-tts` 0.1.1, SDPA attention, no
+  flash-attn), run as a gpuq job outside every production container. fp32 and
+  bf16 ran as two separate processes, one after the other. Raw results:
+  `bench/results-qwen3tts-20261202/{fp32,bf16}/results.json` and `stdout.log`.
+- GPU: patrick GPU2, an RTX 3060 12 GB (gpuq's pool GPU on patrick). GPU0
+  (Whisper) was not touched.
+- Streaming: `qwen-tts` 0.1.1 has no streaming generation. The script reads
+  each 80 ms codec frame (12.5 Hz, 16 codebooks) as the talker produces it, and
+  decodes audio with the model's causal speech tokenizer: the first chunk after
+  2 frames, then every 8 frames, with 25 frames of left context. First audio is
+  the time from the call until the first chunk is decoded. Sampling uses the
+  model defaults (temperature 0.9, top_k 50), with a fixed seed per sentence.
+  Measured difference between the streamed audio and a one-shot decode of the
+  same frames: 26.7 to 73.3 dB SNR on sentences 1 to 4 (10 words or fewer) and
+  18.6 to 27.2 dB on sentences 5 to 8 (17 to 22 words). The streamed audio drifts
+  further from the one-shot decode as the sentence gets longer; whether that
+  is audible has not been checked by ear.
+- Model load: 3.5 s at fp32, 2.7 s at bf16. The cold first sentence after load
+  took 1292 ms (fp32) and 1025 ms (bf16) to first audio; the measured
+  sentences followed it.
+- The same 8 Lester sentences as the IndexTTS2 run, 5 to 22 words, 1.1 to 7.0 s
+  of audio. Min / median / max (= p95 of 8):
+
+  | Precision, emotion | First audio | Full sentence | RTF | Longest playback stall |
+  |---|---|---|---|---|
+  | fp32, neutral | 311 / 322 / 330 ms | 2.3 / 6.7 / 9.3 s | 1.66 / 1.71 / 1.72 | 1.2 / 3.0 / 4.1 s |
+  | fp32, warm | 320 / 322 / 327 ms | 2.0 / 6.3 / 9.8 s | 1.65 / 1.66 / 1.69 | 0.9 / 2.7 / 4.2 s |
+  | fp32, amused | 324 / 327 / 335 ms | 2.3 / 6.9 / 11.6 s | 1.66 / 1.67 / 1.73 | 1.1 / 3.1 / 4.7 s |
+  | bf16, neutral | 316 / 321 / 324 ms | 2.0 / 7.1 / 9.8 s | 1.70 / 1.70 / 1.75 | 0.9 / 3.1 / 4.2 s |
+  | bf16, warm | 318 / 320 / 324 ms | 2.1 / 6.5 / 8.9 s | 1.69 / 1.70 / 1.75 | 1.0 / 2.8 / 4.0 s |
+  | bf16, amused | 319 / 321 / 327 ms | 2.6 / 6.9 / 10.6 s | 1.68 / 1.70 / 1.73 | 1.3 / 3.1 / 4.4 s |
+
+  The longest playback stall is the longest gap a listener would hear if each
+  chunk were played as soon as it was decoded. The instructions cost nothing
+  measurable. bf16 is no faster than fp32.
+- Peak VRAM (NVML device used, sampled every 100 ms; torch reserved in
+  brackets): fp32 9157 MiB (8634 MiB); bf16 4795 MiB (4266 MiB). At fp32 the
+  model does not fit GPU0's free 6.8 GB beside Whisper; at bf16 it does.
+- **Verdict against the bar:** first audio p95 is 324 to 335 ms at both
+  precisions and with every emotion, under the 400 ms bar. But generation runs
+  at RTF 1.65 to 1.75 on the 3060, slower than speech, so a streamed sentence
+  stops for 0.9 to 4.7 s partway through, and a whole sentence takes 2 to
+  11.6 s. Qwen3-TTS 1.7B meets the first-audio bar but cannot stream a
+  sentence without gaps on this GPU in this setup. Not measured: CUDA graphs or
+  `torch.compile`, flash-attn, and the 0.6B model (which has no `instruct`).
+- Sample WAVs (fp32, sentence 6, "Before we change anything…"):
+  `Multimedia/jaidyn-assets/unreviewed/speak-tts-bench-qwen3tts-20261202/attempt-1/fp32/`
+  `neutral_06.wav`, `warm_06.wav` and `amused_06.wav`. Every sentence at both
+  precisions is in the same folder tree, under `fp32/` and `bf16/`.
+
 **Decision: the mood tag format.**
 - The model writes `[mood: amused]` at the start of a sentence. That mood holds
   for the following sentences until the next tag.

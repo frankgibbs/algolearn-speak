@@ -1,0 +1,138 @@
+2026-12-03T03:00:01.194508644Z /bin/sh: 1: sox: not found
+2026-12-03T03:00:01.194611263Z SoX could not be found!
+2026-12-03T03:00:01.194630131Z 
+2026-12-03T03:00:01.194631908Z     If you do not have SoX, proceed here:
+2026-12-03T03:00:01.194633397Z      - - - http://sox.sourceforge.net/ - - -
+2026-12-03T03:00:01.194634801Z 
+2026-12-03T03:00:01.194636207Z     If you do (or think that you should) have SoX, double-check your
+2026-12-03T03:00:01.194637681Z     path variables.
+2026-12-03T03:00:01.194639028Z     
+2026-12-03T03:00:05.302482236Z 
+2026-12-03T03:00:05.302529968Z ********
+2026-12-03T03:00:05.302531958Z Warning: flash-attn is not installed. Will only run the manual PyTorch version. Please install flash-attn for faster inference.
+2026-12-03T03:00:05.302533651Z ********
+2026-12-03T03:00:05.302535031Z  
+2026-12-03T03:00:05.302536436Z loaded in 3.5 s on NVIDIA GeForce RTX 3060, fp32
+2026-12-03T03:00:05.518698760Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:10.627621035Z cold first sentence: first audio 1291.6 ms, full 5261.4 ms
+2026-12-03T03:00:10.631575520Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:13.007047197Z neutral 1: first 322.5 ms, full 2335.5 ms, audio 1.36 s, rtf 1.717, stall 1213.0 ms, snr 67.0
+2026-12-03T03:00:13.011203246Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:18.415667191Z neutral 2: first 319.2 ms, full 5332.0 ms, audio 3.12 s, rtf 1.709, stall 2292.7 ms, snr 39.3
+2026-12-03T03:00:18.419734907Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:23.969050873Z neutral 3: first 322.2 ms, full 5480.9 ms, audio 3.2 s, rtf 1.713, stall 2438.6 ms, snr 33.2
+2026-12-03T03:00:23.973207300Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:29.505178177Z neutral 4: first 320.6 ms, full 5468.5 ms, audio 3.2 s, rtf 1.709, stall 2427.9 ms, snr 37.2
+2026-12-03T03:00:29.509647278Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:37.533095035Z neutral 5: first 322.0 ms, full 7935.3 ms, audio 4.64 s, rtf 1.71, stall 3609.4 ms, snr 21.0
+2026-12-03T03:00:37.537509002Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:46.874764360Z neutral 6: first 330.4 ms, full 9241.5 ms, audio 5.36 s, rtf 1.724, stall 4090.1 ms, snr 24.2
+2026-12-03T03:00:46.878936315Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:00:56.133810658Z neutral 7: first 311.3 ms, full 9155.3 ms, audio 5.52 s, rtf 1.659, stall 3765.4 ms, snr 25.0
+2026-12-03T03:00:56.138062055Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:05.550784226Z neutral 8: first 322.3 ms, full 9312.9 ms, audio 5.6 s, rtf 1.663, stall 3788.9 ms, snr 22.1
+2026-12-03T03:01:05.555346088Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:07.613856155Z warm 1: first 327.3 ms, full 2021.9 ms, audio 1.2 s, rtf 1.685, stall 894.6 ms, snr 73.3
+2026-12-03T03:01:07.618070002Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:12.630780141Z warm 2: first 324.3 ms, full 4945.6 ms, audio 2.96 s, rtf 1.671, stall 2112.1 ms, snr 36.0
+2026-12-03T03:01:12.635225820Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:16.932831979Z warm 3: first 321.8 ms, full 4234.7 ms, audio 2.56 s, rtf 1.654, stall 1832.9 ms, snr 48.3
+2026-12-03T03:01:16.937199308Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:22.770812946Z warm 4: first 321.4 ms, full 5760.9 ms, audio 3.44 s, rtf 1.675, stall 2542.1 ms, snr 33.6
+2026-12-03T03:01:22.775440701Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:29.622935124Z warm 5: first 322.3 ms, full 6769.7 ms, audio 4.08 s, rtf 1.659, stall 2909.0 ms, snr 24.7
+2026-12-03T03:01:29.627485946Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:37.821150614Z warm 6: first 321.2 ms, full 8103.4 ms, audio 4.88 s, rtf 1.661, stall 3353.2 ms, snr 22.0
+2026-12-03T03:01:37.825654411Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:47.662441543Z warm 7: first 322.7 ms, full 9728.7 ms, audio 5.84 s, rtf 1.666, stall 4126.1 ms, snr 24.7
+2026-12-03T03:01:47.666910737Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:57.592317774Z warm 8: first 320.1 ms, full 9813.7 ms, audio 5.92 s, rtf 1.658, stall 4209.3 ms, snr 20.5
+2026-12-03T03:01:57.596833555Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:01:59.903816216Z amused 1: first 323.7 ms, full 2269.9 ms, audio 1.36 s, rtf 1.669, stall 1146.2 ms, snr 68.8
+2026-12-03T03:01:59.908058186Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:02:05.636597328Z amused 2: first 327.9 ms, full 5612.6 ms, audio 3.36 s, rtf 1.67, stall 2561.2 ms, snr 26.7
+2026-12-03T03:02:05.642050467Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:02:11.626811276Z amused 3: first 325.1 ms, full 5913.1 ms, audio 3.52 s, rtf 1.68, stall 2542.6 ms, snr 31.4
+2026-12-03T03:02:11.631312043Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:02:17.649440260Z amused 4: first 332.4 ms, full 5953.0 ms, audio 3.44 s, rtf 1.731, stall 2717.8 ms, snr 31.3
+2026-12-03T03:02:17.654039555Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:02:25.581378141Z amused 5: first 334.7 ms, full 7841.1 ms, audio 4.56 s, rtf 1.72, stall 3506.4 ms, snr 26.2
+2026-12-03T03:02:25.586108026Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:02:37.275433670Z amused 6: first 323.9 ms, full 11565.1 ms, audio 6.96 s, rtf 1.662, stall 4681.2 ms, snr 21.1
+2026-12-03T03:02:37.280106607Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:02:47.110765661Z amused 7: first 325.8 ms, full 9726.8 ms, audio 5.84 s, rtf 1.666, stall 4121.0 ms, snr 25.3
+2026-12-03T03:02:47.115391580Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:02:57.732504093Z amused 8: first 327.3 ms, full 10500.3 ms, audio 6.32 s, rtf 1.661, stall 4253.1 ms, snr 23.5
+2026-12-03T03:02:57.800410713Z {"gpu": "NVIDIA GeForce RTX 3060", "precision": "fp32", "load_s": 3.47, "peak_vram_mib": {"torch_max_allocated": 8321, "torch_max_reserved": 8634, "device_used_nvml": 9157, "nvml_samples": 1752}}
+2026-12-03T03:02:57.800488546Z neutral {"first_audio_ms": {"min": 311.3, "median": 322.1, "p95": 330.4, "max": 330.4}, "full_ms": {"min": 2335.5, "median": 6708.1, "p95": 9312.9, "max": 9312.9}, "rtf": {"min": 1.659, "median": 1.7095, "p95": 1.724, "max": 1.724}, "max_stall_ms": {"min": 1213.0, "median": 3024.0, "p95": 4090.1, "max": 4090.1}}
+2026-12-03T03:02:57.800512302Z warm {"first_audio_ms": {"min": 320.1, "median": 322.05, "p95": 327.3, "max": 327.3}, "full_ms": {"min": 2021.9, "median": 6265.299999999999, "p95": 9813.7, "max": 9813.7}, "rtf": {"min": 1.654, "median": 1.6635, "p95": 1.685, "max": 1.685}, "max_stall_ms": {"min": 894.6, "median": 2725.55, "p95": 4209.3, "max": 4209.3}}
+2026-12-03T03:02:57.800831711Z amused {"first_audio_ms": {"min": 323.7, "median": 326.55, "p95": 334.7, "max": 334.7}, "full_ms": {"min": 2269.9, "median": 6897.05, "p95": 11565.1, "max": 11565.1}, "rtf": {"min": 1.661, "median": 1.6695, "p95": 1.731, "max": 1.731}, "max_stall_ms": {"min": 1146.2, "median": 3112.1000000000004, "p95": 4681.2, "max": 4681.2}}
+2026-12-03T03:03:02.662489550Z /bin/sh: 1: sox: not found
+2026-12-03T03:03:02.662598018Z SoX could not be found!
+2026-12-03T03:03:02.662604038Z 
+2026-12-03T03:03:02.662606243Z     If you do not have SoX, proceed here:
+2026-12-03T03:03:02.662608155Z      - - - http://sox.sourceforge.net/ - - -
+2026-12-03T03:03:02.662610071Z 
+2026-12-03T03:03:02.662611906Z     If you do (or think that you should) have SoX, double-check your
+2026-12-03T03:03:02.662613852Z     path variables.
+2026-12-03T03:03:02.662615725Z     
+2026-12-03T03:03:05.967524758Z 
+2026-12-03T03:03:05.967549022Z ********
+2026-12-03T03:03:05.967551728Z Warning: flash-attn is not installed. Will only run the manual PyTorch version. Please install flash-attn for faster inference.
+2026-12-03T03:03:05.967553919Z ********
+2026-12-03T03:03:05.967555766Z  
+2026-12-03T03:03:05.967557700Z loaded in 2.7 s on NVIDIA GeForce RTX 3060, bf16
+2026-12-03T03:03:06.171741987Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:10.313675558Z cold first sentence: first audio 1024.6 ms, full 4310.1 ms
+2026-12-03T03:03:10.317793317Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:12.304512503Z neutral 1: first 320.1 ms, full 1960.1 ms, audio 1.12 s, rtf 1.75, stall 901.2 ms, snr 45.9
+2026-12-03T03:03:12.308545746Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:17.439635864Z neutral 2: first 319.3 ms, full 5071.0 ms, audio 2.96 s, rtf 1.713, stall 2220.2 ms, snr 35.6
+2026-12-03T03:03:17.443952139Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:22.112073170Z neutral 3: first 321.8 ms, full 4611.0 ms, audio 2.72 s, rtf 1.695, stall 2206.1 ms, snr 38.6
+2026-12-03T03:03:22.116237544Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:27.878403607Z neutral 4: first 317.4 ms, full 5704.2 ms, audio 3.36 s, rtf 1.698, stall 2663.5 ms, snr 33.2
+2026-12-03T03:03:27.882877949Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:36.388706031Z neutral 5: first 315.7 ms, full 8438.5 ms, audio 4.96 s, rtf 1.701, stall 3542.4 ms, snr 18.6
+2026-12-03T03:03:36.392953288Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:45.727145279Z neutral 6: first 322.0 ms, full 9263.4 ms, audio 5.44 s, rtf 1.703, stall 3977.3 ms, snr 25.7
+2026-12-03T03:03:45.731292343Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:03:55.615533584Z neutral 7: first 324.0 ms, full 9813.2 ms, audio 5.76 s, rtf 1.704, stall 4209.2 ms, snr 24.6
+2026-12-03T03:03:55.619950627Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:05.061093158Z neutral 8: first 321.4 ms, full 9370.1 ms, audio 5.52 s, rtf 1.697, stall 3969.5 ms, snr 20.7
+2026-12-03T03:04:05.065579818Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:07.195775140Z warm 1: first 320.5 ms, full 2103.6 ms, audio 1.2 s, rtf 1.753, stall 983.1 ms, snr 40.7
+2026-12-03T03:04:07.199943867Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:12.189916903Z warm 2: first 322.0 ms, full 4933.7 ms, audio 2.88 s, rtf 1.713, stall 2233.4 ms, snr 38.0
+2026-12-03T03:04:12.194176473Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:17.129872685Z warm 3: first 318.1 ms, full 4894.8 ms, audio 2.88 s, rtf 1.7, stall 2200.0 ms, snr 37.7
+2026-12-03T03:04:17.134292373Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:22.541644976Z warm 4: first 319.6 ms, full 5348.9 ms, audio 3.12 s, rtf 1.714, stall 2309.3 ms, snr 33.8
+2026-12-03T03:04:22.546241443Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:30.212649736Z warm 5: first 324.0 ms, full 7603.2 ms, audio 4.48 s, rtf 1.697, stall 3279.2 ms, snr 26.4
+2026-12-03T03:04:30.217241022Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:39.208776924Z warm 6: first 319.7 ms, full 8924.4 ms, audio 5.28 s, rtf 1.69, stall 3960.7 ms, snr 25.2
+2026-12-03T03:04:39.213352608Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:47.955572581Z warm 7: first 319.3 ms, full 8675.4 ms, audio 5.12 s, rtf 1.694, stall 3716.1 ms, snr 27.2
+2026-12-03T03:04:47.960008433Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:56.962654129Z warm 8: first 321.8 ms, full 8944.1 ms, audio 5.28 s, rtf 1.694, stall 3978.3 ms, snr 18.6
+2026-12-03T03:04:56.967302861Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:04:59.624756590Z amused 1: first 319.0 ms, full 2629.3 ms, audio 1.52 s, rtf 1.73, stall 1319.9 ms, snr 37.4
+2026-12-03T03:04:59.629075937Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:05:04.855808605Z amused 2: first 322.3 ms, full 5170.9 ms, audio 3.04 s, rtf 1.701, stall 2208.8 ms, snr 34.0
+2026-12-03T03:05:04.860134700Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:05:10.905515939Z amused 3: first 325.5 ms, full 5986.8 ms, audio 3.52 s, rtf 1.701, stall 2644.0 ms, snr 29.6
+2026-12-03T03:05:10.909871228Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:05:16.383737063Z amused 4: first 319.9 ms, full 5416.2 ms, audio 3.2 s, rtf 1.693, stall 2376.3 ms, snr 33.3
+2026-12-03T03:05:16.388185956Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:05:24.312515945Z amused 5: first 319.6 ms, full 7843.3 ms, audio 4.64 s, rtf 1.69, stall 3520.0 ms, snr 21.3
+2026-12-03T03:05:24.317008363Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:05:33.374686480Z amused 6: first 320.2 ms, full 8998.9 ms, audio 5.28 s, rtf 1.704, stall 4034.7 ms, snr 23.1
+2026-12-03T03:05:33.379312058Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:05:42.423697619Z amused 7: first 326.8 ms, full 8987.8 ms, audio 5.28 s, rtf 1.702, stall 4017.0 ms, snr 26.0
+2026-12-03T03:05:42.428081566Z Setting `pad_token_id` to `eos_token_id`:2150 for open-end generation.
+2026-12-03T03:05:53.144671598Z amused 8: first 321.8 ms, full 10643.0 ms, audio 6.32 s, rtf 1.684, stall 4401.1 ms, snr 21.0
+2026-12-03T03:05:53.166763476Z {"gpu": "NVIDIA GeForce RTX 3060", "precision": "bf16", "load_s": 2.71, "peak_vram_mib": {"torch_max_allocated": 4179, "torch_max_reserved": 4266, "device_used_nvml": 4795, "nvml_samples": 1693}}
+2026-12-03T03:05:53.166780954Z neutral {"first_audio_ms": {"min": 315.7, "median": 320.75, "p95": 324.0, "max": 324.0}, "full_ms": {"min": 1960.1, "median": 7071.35, "p95": 9813.2, "max": 9813.2}, "rtf": {"min": 1.695, "median": 1.702, "p95": 1.75, "max": 1.75}, "max_stall_ms": {"min": 901.2, "median": 3102.95, "p95": 4209.2, "max": 4209.2}}
+2026-12-03T03:05:53.166784857Z warm {"first_audio_ms": {"min": 318.1, "median": 320.1, "p95": 324.0, "max": 324.0}, "full_ms": {"min": 2103.6, "median": 6476.049999999999, "p95": 8944.1, "max": 8944.1}, "rtf": {"min": 1.69, "median": 1.6985000000000001, "p95": 1.753, "max": 1.753}, "max_stall_ms": {"min": 983.1, "median": 2794.25, "p95": 3978.3, "max": 3978.3}}
+2026-12-03T03:05:53.166794251Z amused {"first_audio_ms": {"min": 319.0, "median": 321.0, "p95": 326.8, "max": 326.8}, "full_ms": {"min": 2629.3, "median": 6915.05, "p95": 10643.0, "max": 10643.0}, "rtf": {"min": 1.684, "median": 1.701, "p95": 1.73, "max": 1.73}, "max_stall_ms": {"min": 1319.9, "median": 3082.0, "p95": 4401.1, "max": 4401.1}}
