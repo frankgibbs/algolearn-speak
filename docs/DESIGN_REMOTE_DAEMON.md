@@ -1850,6 +1850,13 @@ This is a decision, not a measured property of the system.
   start. When the baseline version changes (release 1's version 1 to this
   version 2), the new file goes into the volume before the image is
   rebuilt: the new daemon refuses the old version and would not start.
+  (Verified fact, 2026-12-02 20:23 PT: deploying fa36ac6 before the version
+  2 file was installed crash-looped the daemon on "not a mood baseline of
+  version 2" until the file went in. The CLAUDE.md deploy section now opens
+  with this check.)
+- Installed 2026-12-02 20:23 PT: version 2, `made_at`
+  2026-12-02T20:23:36-08:00, 75 turns, 21 corrections, with the
+  thresholds of the recalibration record above.
 
 **Verified facts (2026-12-02 defects, from the Loki log of `speak-telegram`
 and the kept clips).**

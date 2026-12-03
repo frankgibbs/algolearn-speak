@@ -851,6 +851,18 @@ means "not ready or not running", never "running without models".
 
 ## Deployment on patrick
 
+**Before every rebuild, check the mood baseline version.** If the build
+changes `speak_mood.BASELINE_VERSION`, the volume's
+`/var/lib/speak/mood_baseline.json` must already hold a baseline of the
+new version, or the new daemon refuses it at start and calls are down
+(this happened on 2026-12-02, 20:23 PT, version 1 to 2). Order: make it
+with `scripts/calibrate_mood.py baseline`, `docker cp` it into the volume
+(that works on the running or stopped container, while no call is
+connected), then run the command below. Check the version of the
+installed file (`docker --context patrick exec speak-telegram cat
+/var/lib/speak/mood_baseline.json`, read only) against
+`BASELINE_VERSION` before every deploy.
+
 Deployed from this repo with the `patrick` docker context (owner decision
 2026-10-15); there is no deploy directory on patrick. Compose runs here,
 streams the build context to patrick's Docker, and reads the git-ignored
