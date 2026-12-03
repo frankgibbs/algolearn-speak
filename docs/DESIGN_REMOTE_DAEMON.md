@@ -1705,6 +1705,14 @@ measured properties of the system.
   the rest 0. No label other than neutral or calm is over 25%, so the 13.3
   thresholds stand unchanged.
 
+- **Deploy (2026-12-02 18:55 PT, commit 9166aa0):** the daemon loaded the
+  baseline (31 clips) and the model. Load-time timing on GPU0, 20 passes on 2
+  to 30 s of noise: p50 32 ms, p95 111 ms, max 137 ms. That p95 is over the
+  100 ms target; the slow passes are the 18 to 30 s lengths (2 to 3 windows).
+  Live `mood_ms` on real replies is not yet measured. torch on GPU0: 1567 MiB
+  allocated, 4190 MiB reserved. nvidia-smi GPU0: 8225 / 12288 MiB (was 5431
+  MiB before the mood model).
+
 **Builder decisions (release 1).**
 - The scored span is the one a reply clip keeps: from the later of the 0.5 s
   pre-roll and the first worded Whisper segment, to the end of the last. Speech
