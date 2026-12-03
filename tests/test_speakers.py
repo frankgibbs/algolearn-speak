@@ -79,9 +79,10 @@ class TestThresholds(unittest.TestCase):
 
 
 class TestWordTimedSpans(unittest.TestCase):
-    """Design 12.7, third amendment: listen's segment spans run from the first word's start to
-    the last word's end. Whisper's own segment span is padded (a 0.5 s "Yes." came back as
-    0.0 to 2.0 s), and the label rules are about seconds of speech."""
+    """Design 12.7, third amendment: listen transcribes with word timing, so its segment spans
+    run from the first word's start to the last word's end. Without word timing Whisper's span
+    is padded (a 0.5 s "Yes." came back as 0.0 to 2.0 s), and the label rules are about
+    seconds of speech."""
 
     @staticmethod
     def segment(start, end, text, words):
@@ -96,8 +97,12 @@ class TestWordTimedSpans(unittest.TestCase):
                                                      (0.4, 0.58, " it's"), (0.58, 0.74, " fine.")])),
                          (0.0, 0.74, " Yeah, now it's fine."))
 
-    def test_a_segment_with_no_timed_word_has_no_time(self):
-        self.assertEqual(eng.word_span(self.segment(1.5, 3.5, " Hm.", [])), (1.5, 1.5, " Hm."))
+    def test_a_punctuation_segment_with_no_timed_word_has_no_time(self):
+        self.assertEqual(eng.word_span(self.segment(1.5, 3.5, " ...", [])), (1.5, 1.5, " ..."))
+
+    def test_words_with_no_times_raise(self):
+        with self.assertRaises(RuntimeError):
+            eng.word_span(self.segment(1.5, 3.5, " Hm.", []))
 
     def test_transcribe_timed_asks_whisper_for_word_times(self):
         engines = eng.Engines("k", "w", "en")

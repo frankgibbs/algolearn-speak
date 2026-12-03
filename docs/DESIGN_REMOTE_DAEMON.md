@@ -1226,9 +1226,11 @@ as a 2 s chunk: 0.798, 0.717 and 0.704, under REJECT, so "not Frank". The last
 sentence of the 16:05 reply was a 2.0 s span holding 0.94 s of words; it was
 scored alone at 0.703 and read "not Frank" inside a "mixed" reply.
 - Fix: listen's transcription (`Engines.transcribe_timed`) runs faster-whisper
-  with `word_timestamps=True`, and each segment's span runs from its first
-  word's start to its last word's end (`word_span`). A segment with no timed
-  word gets no time. The rules and thresholds are unchanged.
+  with `word_timestamps=True`. With word timing, faster-whisper spans each
+  segment from its first word's start to its last word's end; `word_span` takes
+  the words' own times. A segment with no timed word gets no time only when its
+  text has no letter or digit; words without times raise. The rules and
+  thresholds are unchanged.
 - The hold check and the HTTP transcription (`Engines.transcribe`) keep the
   untimed call: they use only the text.
 - With word spans those three replies are under 2 s and read Frank on the
@@ -1237,8 +1239,14 @@ scored alone at 0.703 and read "not Frank" inside a "mixed" reply.
   (`test_the_call_of_2026_12_02_1605_replayed`), with the word times measured
   by large-v3-turbo on the same clips and the scores re-measured by WavLM
   against the live print.
-- Another voice talking for 2 s or more on an authenticated call still reads
-  "not Frank".
+- Another voice with 2 s or more of word-timed speech on an authenticated call
+  still reads "not Frank". Word times run slightly short of the voiced audio
+  ("No." was 0.12 s of words, about 0.22 s voiced), so a stranger's reply of
+  just over 2 s can measure under 2 s and read Frank as too short.
+- Enrolment (its 20 s minimum), passive refinement windows and reply clips go
+  through the same capture, so their seconds are word-timed too. Reply clips
+  kept before this change have padded spans in their sidecars; those after it
+  have word spans.
 
 Floor evidence (measured 2026-12-02 on 109 reply clips from that day, 151
 checks, re-scored against the live print on the spans listed in the clips):

@@ -121,12 +121,17 @@ class SpeakerEmbedder:
 
 
 def word_span(segment: Any) -> tuple[float, float, str]:
-    """One faster-whisper segment transcribed with word_timestamps -> (its first word's start,
-    its last word's end, its text); no words: (its start, its start, its text)."""
+    """One faster-whisper segment transcribed with word_timestamps -> (start, end, text). With
+    word timing faster-whisper already spans a segment from its first word's start to its last
+    word's end; this takes the words' own times. A segment with no timed word is given no time
+    (start == end) only when its text has no letter or digit (punctuation that
+    merge_punctuations emptied); words with no times raise."""
     words = segment.words
-    if not words:
-        return float(segment.start), float(segment.start), segment.text
-    return float(words[0].start), float(words[-1].end), segment.text
+    if words:
+        return float(words[0].start), float(words[-1].end), segment.text
+    if any(ch.isalnum() for ch in segment.text):
+        raise RuntimeError(f"Whisper returned the segment {segment.text!r} with no word times")
+    return float(segment.start), float(segment.start), segment.text
 
 
 class Engines:
@@ -286,10 +291,10 @@ class Engines:
     def transcribe_timed(self, audio: np.ndarray) -> list[tuple[float, float, str]]:
         """16 kHz mono float32 -> Whisper's segments as (start, end, text), seconds from the
         start of `audio`, each span from its first word's start to its last word's end
-        (word_timestamps). listen labels the speaker per segment group (speak_speakers), and the
-        label's rules are about seconds of speech (docs/DESIGN_REMOTE_DAEMON.md 12.7, third
-        amendment): a segment's own span is padded, a 0.3 s "Yes." came back as 0.0 to 2.0 s.
-        A segment with no timed word is given no time (start == end), so it is not scored."""
+        (word_timestamps; word_span). listen labels the speaker per segment group
+        (speak_speakers), and the label's rules are about seconds of speech
+        (docs/DESIGN_REMOTE_DAEMON.md 12.7, third amendment): without word timing the spans are
+        padded, a 0.3 s "Yes." came back as 0.0 to 2.0 s."""
         segments, _info = self._whisper.transcribe(audio, language=self.language, beam_size=1, vad_filter=False,
                                                    word_timestamps=True)
         return [word_span(s) for s in segments]
