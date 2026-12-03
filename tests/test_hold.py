@@ -1121,7 +1121,7 @@ class TestCallAuthentication(HoldServiceCase):
             self.assertTrue(t.startswith("[speaker: Frank]\n"), t)
         self.assertEqual(self.labels()[1:], [(spk.OWNER, True, False)] * 4)
         # The same "Yes." on Whisper's padded span is a 2 s chunk under REJECT: "not Frank".
-        self.assertEqual(self.replay([([(0.0, 1.5)], [0.717])])[0], "[speaker: not Frank]\ns0.")
+        self.assertEqual(self.replay([([(0.0, 1.5)], [0.717])])[0], f"[speaker: not Frank]\n{MOOD_LINE}\ns0.")
         # Another voice talking 2 s or more on the authenticated call is still flagged.
         self.assertTrue(self.replay_whisper([([(0.0, 3.0, " Someone else.", [(0.1, 2.9)])], [0.70])])[0]
                         .startswith("[speaker: not Frank]\n"))

@@ -1717,6 +1717,10 @@ measured properties of the system.
   its revision; a file for another model or revision, under 20 clips, or with a
   spread under 0.001 is refused. The calibration script refuses to overwrite a
   file and exits 2 without writing when a label passes the 25% share.
+- The baseline clips were kept before Whisper segments became word-timed
+  (12.7, third amendment, commit 33440b5); live replies are now scored on the
+  tighter word-timed span. The baseline is re-run once enough word-timed clips
+  are kept, with the same script.
 - Installing the baseline follows the voiceprint precedent: `docker cp` into the
   volume while no call is connected; the daemon reads it at start.
 - `Engines.load` times 20 passes on 2 to 30 s of audio after warming, and logs
