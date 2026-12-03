@@ -1570,3 +1570,158 @@ comes from model cards read on 2026-12-02 and earlier knowledge.
 Every downloaded model is copied into the NAS archive
 (`comfyui-archive/audio_tts/` or `comfyui-archive/audio_ser/`), so a rebuild
 restores it from the NAS and does not download it again.
+
+## 14. Where a call turn's time goes (measured 2026-12-02)
+
+### 14.1 What the owner asked
+
+Frank wants calls to feel more fluid (2026-12-02). This section measures each
+stage of one conversational turn and ranks the changes by seconds saved. It is
+a measurement and a recommendation; nothing here is built yet.
+
+### 14.2 Data (Verified)
+
+- Source: the `speak-telegram` container log on patrick
+  (`docker --context patrick logs -t`) and the reply-clip sidecars in
+  `/var/lib/speak/replies` (copied out with `docker cp`; nothing was run in
+  the container). Code at commit 2960356.
+- The container was recreated at 14:57 PT, so its log holds the calls of
+  15:00-15:40 PT (9 calls) and 17:58-18:15 PT (one 17-minute call, the quiz).
+  The log has no call between 15:40 and 17:58 PT. The 109 sidecars reach back
+  to 11:00 PT, but a sidecar has only its save time, so stages are measured
+  from the log alone.
+- Turns: 48 captures (listen, converse and call greetings), 39 of them a
+  converse that followed a reply on the same call. The quiz call alone gives
+  25 captures and 24 converse turns.
+- All times come from one clock (the daemon's). Percentiles are linear
+  interpolation.
+
+### 14.3 How each stage works today (Verified, file:line at 2960356)
+
+- (a) End-of-speech wait. `record()` plays the ear-open cue (0.2 s silence
+  plus a 0.5 s 880 Hz tone, speak_telegram_daemon.py:867-868) and then
+  `_capture` feeds 32 ms blocks to Silero (speak_telegram.py:1582-1608). The
+  VAD is a `VADIterator` with `min_silence_duration_ms = silence_seconds *
+  1000` and `speech_pad_ms=300` (speak_telegram.py:401-410); the capture ends
+  on its "end" event (speak_telegram.py:1601-1602). `silence_seconds`
+  defaults to 2.0 in the MCP tools (speak_server.py:722, 743, 773), and the
+  captured audio keeps 0.5 s of pre-roll (speak_telegram.py:70, 1599).
+- (b) Whisper. Runs only after the capture ends, on the whole reply:
+  faster-whisper large-v3-turbo, `beam_size=1`, `vad_filter=False`
+  (speak_engines.py:274-278), called from `_capture`
+  (speak_telegram_daemon.py:872-875), which logs "listen: Xs of audio
+  transcribed in Ys".
+- (c) Speaker scoring. After Whisper the rising chime (0.10 s + 0.14 s,
+  speak_tone.py:36-39) is played and waited for
+  (speak_telegram_daemon.py:895), then `label_transcript` scores the reply
+  (speak_telegram_daemon.py:899, speak_speakers.py:174), logged as "listen:
+  speaker ... in Zs" (speak_telegram_daemon.py:915). The clip is then saved
+  and offered to the voiceprint (speak_telegram_daemon.py:917-918) before the
+  reply returns.
+- (d) Claude's turn. The reply travels daemon to MCP server to Claude Code;
+  the model writes the whole next `converse(text)` and the MCP server sends it
+  (speak_server.py:381-386). The daemon logs "converse from ...: started"
+  when it takes the request (speak_telegram_daemon.py:1286).
+- (e) TTS to first audio. Already streamed: `synthesize_segments` yields one
+  Kokoro segment per sentence (speak_engines.py:237-257) and `play_watched`
+  queues each as it is made (speak_telegram.py:1441); `first_audio_ms` is the
+  time to the first queued segment (speak_telegram.py:1402-1403), reported in
+  `speech_stream_done`.
+- (f) Playback. The reply's audio length (`speech_stream_done.audio_ms`),
+  then the 0.7 s ear-open cue before Frank can be heard again.
+
+### 14.4 Measured per stage
+
+| Stage | How measured | All calls n | median | p90 | Quiz call median | p90 |
+|---|---|---|---|---|---|---|
+| (a) end-of-speech wait | captured length − 0.5 s pre-roll − Whisper's speech span (sidecar `seconds`) | 48 | 2.20 s | 3.39 s | 2.24 s | 3.56 s |
+| (b) Whisper | "transcribed in" figure | 48 | 0.60 s | 0.70 s | 0.60 s | 0.76 s |
+| (c) speaker scoring | "speaker ... in" figure | 48 | 0.05 s | 0.14 s | 0.06 s | 0.13 s |
+| (b) end to reply ready | chime + (c) + clip + voiceprint | 48 | 0.29 s | 0.39 s | 0.29 s | 0.39 s |
+| (d) Claude's turn | reply ready (last log line of the listen) to the next "converse ... started" | 39 | 3.35 s | 11.43 s | 2.49 s | 5.15 s |
+| (e) TTS to first audio | "started" to the first `playback_queued` | 39 | 0.12 s | 0.17 s | 0.13 s | 0.16 s |
+| (f) playback | `speech_stream_done.audio_ms` | 39 | 22.9 s | 34.4 s | 24.0 s | 35.8 s |
+| Frank's last word to Lester's first audio | (a)+(b)+(c)+chime+(d)+(e) per turn | 39 | 6.68 s | 16.18 s | 5.96 s | 9.22 s |
+
+Notes on the figures:
+- (a) is set by construction to 2.0 s of Silero silence. The measured 2.20 s
+  median carries Whisper's span error; the high values (3.4-3.9 s) are turns
+  where Whisper ended the span early, the low ones (0.05-1.0 s) where it ran
+  the span into the silence. 2.0-2.3 s is the real wait.
+- Whisper's one slow run, 4.5 s on 29.2 s of audio at 15:04, was the first
+  capture after a call connected; every other run took 0.5-1.4 s.
+- (d) does not grow with the reply's length: across 37 turns with (d) under
+  15 s the correlation with the reply's spoken length is r = 0.09, and the
+  median is 3.06 s for replies under 20 s against 3.43 s for longer ones. The
+  slow turns (9.8-33.1 s) are turns where Claude did tool work (checks,
+  agents) before answering. The quiz call, with no tool work, had a 2.49 s
+  median and a 1.19 s minimum.
+- (e) is already near zero: TTS streaming is done.
+- Of the median 6.7 s Frank waits, 2.2 s is the silence wait, 0.9 s is
+  Whisper, chime and scoring, 3.35 s is Claude, and 0.12 s is TTS.
+
+### 14.5 Pauses in Frank's speech (Verified, energy estimate)
+
+To size a shorter silence wait, the 64 kept reply clips of 2 s or more were
+scanned for their longest internal pause (20 ms frames, speech = 12 dB over
+the clip's 10th-percentile frame, at least −55 dBFS; an energy estimate, not
+Silero). The share of replies with a pause at least this long:
+
+| Pause | 0.6 s | 0.8 s | 1.0 s | 1.2 s | 1.5 s | 2.0 s |
+|---|---|---|---|---|---|---|
+| Replies | 39% | 27% | 16% | 8% | 2% | 0% |
+
+The 2.0 s column is 0% by construction: a longer pause would have ended the
+capture. The median longest pause is 0.54 s, p90 1.14 s, max 1.70 s.
+
+### 14.6 Stages not logged, and the one line that captures each
+
+- Frank's real end of speech and his response time. Add to `_capture`
+  (speak_telegram.py, at the `return` on the "end" event) one line: "capture:
+  %.2fs of speech, first speech %.2fs after the ear opened, ended after
+  %.2fs of silence (silence_seconds %.1f)". It replaces the derived (a) with
+  the VAD's own figure.
+- Wire and MCP time inside (d). Add in the request handler after
+  `self._send(peer, reply)` (speak_telegram_daemon.py:1293) one line:
+  "%s from %s: reply sent, %.2fs after started". The gap from that line to the
+  next "started" is then (d) exactly. To split Claude from the MCP hop, the
+  MCP server adds a request field with the seconds since its previous reply
+  arrived, and the "started" line (speak_telegram_daemon.py:1286) logs it.
+
+### 14.7 Recommendations, ranked by seconds saved per turn
+
+1. **A faster Claude turn (stage d): about 1 s at the median, 6 s or more at
+   p90.** (d) is the largest stage (median 3.35 s, p90 11.4 s), and it is
+   almost all model time, not writing time (r = 0.09 against reply length).
+   On a call, answer first with what is known and send tool work to
+   background agents after the turn, never between Frank's words and the
+   reply. The quiz call, with no tool work, shows what that buys: median
+   2.49 s and p90 5.15 s against 3.35 s and 11.4 s. The saving is an
+   estimate from that difference.
+2. **An adaptive end-of-speech wait (stage a): about 1.0 s on most turns.**
+   At 1.0 s of silence, run Whisper on the audio so far. If the transcript
+   ends a sentence and its last word is not a filler or a joining word (um,
+   uh, and, so, but, because), end the capture there; otherwise wait the full
+   2.0 s as today. At a fixed 1.0 s, 16% of replies would have been cut at a
+   pause; the transcript check guards exactly those mid-thought pauses, which
+   end on a filler or a joining word ("Um, inflation and, um, ..." at 18:06).
+   A fixed 1.5 s would save 0.5 s and cut about 2% of replies; the adaptive
+   rule saves twice that.
+3. **Whisper started during the silence wait (stage b): about 0.6 s on every
+   turn.** Whisper today starts only after the 2.0 s wait ends. Run it at
+   the 1.0 s mark (the same run rule 2 uses); if speech resumes, discard it
+   and run again at the next silence. On turns that wait the full 2.0 s the
+   transcript is ready when the wait ends, so the 0.6 s median (0.7 s p90)
+   leaves the critical path. Per-sentence Whisper while Frank talks would
+   save the same 0.6 s at more cost, because only the last piece is ever on
+   the critical path.
+
+Not ranked:
+- Streaming TTS saves nothing: it is in place, and first audio is 0.12 s
+  median (0.17 s p90). The section 13 engine swap must keep a first audio
+  this low.
+- The chime is waited for before scoring (speak_telegram_daemon.py:895).
+  Queueing it without waiting would save 0.24 s on every turn.
+- Playback (median 22.9 s per reply against Frank's median 4.9 s capture) is
+  listening time, not wait time. Shorter replies shorten the turn but, by
+  the r = 0.09 above, do not speed Claude's part.
