@@ -1682,7 +1682,7 @@ capture. The median longest pause is 0.54 s, p90 1.14 s, max 1.70 s.
   %.2fs of silence (silence_seconds %.1f)". It replaces the derived (a) with
   the VAD's own figure.
 - Wire and MCP time inside (d). Add in the request handler after
-  `self._send(peer, reply)` (speak_telegram_daemon.py:1293) one line:
+  `self._send(peer, reply)` (speak_telegram_daemon.py:1294) one line:
   "%s from %s: reply sent, %.2fs after started". The gap from that line to the
   next "started" is then (d) exactly. To split Claude from the MCP hop, the
   MCP server adds a request field with the seconds since its previous reply
