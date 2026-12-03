@@ -1523,6 +1523,53 @@ comes from model cards read on 2026-12-02 and earlier knowledge.
 - The production precision follows the owner decision of 2026-10-15 (full
   precision, fp32) unless the owner changes it.
 
+**Decision (Frank, 2026-12-02 call): IndexTTS2 first.** Start with IndexTTS2;
+try Qwen3-TTS only if IndexTTS2 is too slow.
+
+**Measured: IndexTTS2 speed (2026-12-02, gpuq job
+`speak-tts-bench-indextts2-20261202`, client `jaidyn`, exit 0).**
+- How it ran: script `bench/indextts2_latency.py`, wrapper image
+  `jaidyn/jaidyn-render@sha256:b62a5a9c…`, against the warm `comfyui-video`
+  service (`jaidyn/comfyui-video@sha256:4d6de3c1…`, node
+  `snicolast/ComfyUI-IndexTTS2@5b33e02`, `IndexTTS2Advanced`), the same path as
+  Jaidyn's voice jobs. Existing checkpoints, nothing downloaded. Raw results:
+  `bench/results-indextts2-20261202/results.json`; WAVs on the NAS at
+  `Multimedia/jaidyn-assets/unreviewed/speak-tts-bench-indextts2-20261202/attempt-1/wav/`.
+- GPU: tensor's RTX 5090 (`cuda:0 NVIDIA GeForce RTX 5090`).
+- Precision: FP32 (`use_fp16=false`, the node default). Node settings as
+  Jaidyn uses them: `num_beams` 3, temperature 0.8, top_p 0.85, top_k 30, no
+  CUDA kernel. Voice reference `jaidyn_voice_ref.wav` (21.0 s); there is no
+  Lester reference clip yet.
+- Times are ComfyUI execution time per prompt (server `execution_start` to
+  `execution_success`). The node returns the whole sentence at once, so this
+  is also the time to first audio.
+- Model load: 54.7 s (cold first sentence 57.9 s, the same sentence warm
+  3.2 s), after `POST /free` unloaded the cached model.
+- 8 Lester sentences of 5 to 22 words, 1.4 to 5.4 s of audio each:
+
+  | Emotion | Per sentence min / median / max (= p95 of 8) | RTF median / max |
+  |---|---|---|
+  | off (emotion from the reference voice) | 2388 / 4305 / 5935 ms | 1.20 / 1.65 |
+  | on (vector happy 0.7, surprised 0.1, calm 0.2, weight 0.8) | 2399 / 4361 / 5139 ms | 1.22 / 1.68 |
+
+  The emotion vector costs nothing measurable. Every sentence took longer
+  than the audio it made (RTF above 1).
+- Peak VRAM (`/system_stats`, sampled every 100 ms, 1230 samples): torch
+  reserved 9184 MiB, device used 9338 MiB.
+- **Estimate (not measured), RTX 3060:** the 3060 has 360 GB/s of memory
+  bandwidth against the 5090's 1792 GB/s (5.0x) and 12.7 against 104.8 FP32
+  TFLOPS (8.2x). Autoregressive decoding at batch 1 is bound by bandwidth and
+  kernel launches, so a 3060 is expected to be 2 to 5 times slower: about 5 to
+  12 s per sentence at the median and 10 to 30 s at the slowest. At FP32 the
+  9.2 GB peak does not fit GPU0's free 6.8 GB.
+- **Verdict against the bar:** first audio p95 is 5.9 s on the 5090, about 15
+  times the 400 ms bar, and the VRAM bar also fails on GPU0. Settings not
+  tried (`num_beams` 1, FP16, a cached speaker condition: the node writes the
+  reference to a new temp file per call, so IndexTTS2 recomputes it every
+  sentence) were not measured; closing a 15x gap with RTF already above 1
+  would take more than any one of them is expected to give (judgment, not measured). IndexTTS2 is
+  too slow; under the decision above, Qwen3-TTS is the next candidate.
+
 **Decision: the mood tag format.**
 - The model writes `[mood: amused]` at the start of a sentence. That mood holds
   for the following sentences until the next tag.

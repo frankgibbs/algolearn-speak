@@ -1,0 +1,546 @@
+{
+  "started_utc": "2026-12-03T02:24:14.455785+00:00",
+  "finished_utc": "2026-12-03T02:26:32.609823+00:00",
+  "gpu": "cuda:0 NVIDIA GeForce RTX 5090 : cudaMallocAsync",
+  "precision": "FP32 (IndexTTS2Advanced use_fp16=false, the node default)",
+  "node_settings": {
+    "num_beams": 3,
+    "max_text_tokens_per_segment": 120,
+    "temperature": 0.8,
+    "top_p": 0.85,
+    "top_k": 30,
+    "do_sample": true,
+    "use_cuda_kernel": false
+  },
+  "emotion_on": {
+    "vector": {
+      "happy": 0.7,
+      "angry": 0.0,
+      "sad": 0.0,
+      "afraid": 0.0,
+      "disgusted": 0.0,
+      "melancholic": 0.0,
+      "surprised": 0.1,
+      "calm": 0.2
+    },
+    "emotion_control_weight": 0.8
+  },
+  "reference": {
+    "file": "jaidyn_voice_ref.wav",
+    "seconds": 21.0
+  },
+  "model_load_ms_estimate": 54650,
+  "cold": {
+    "label": "00_warmup_cold",
+    "prompt_id": "d8a5aee2-859f-4d57-91f9-3767e4c61420",
+    "exec_ms": 57891,
+    "wall_ms": 58260.3,
+    "audio_s": 1.974,
+    "rtf": 29.331,
+    "cached_nodes": [
+      []
+    ],
+    "wav": "wav/00_warmup_cold.wav"
+  },
+  "warm_repeat": {
+    "label": "99_warmup_warm",
+    "prompt_id": "2dff83a8-6565-49a0-86ce-c906048fb470",
+    "exec_ms": 3241,
+    "wall_ms": 3618.2,
+    "audio_s": 2.508,
+    "rtf": 1.292,
+    "cached_nodes": [
+      [
+        "1"
+      ]
+    ],
+    "wav": "wav/99_warmup_warm.wav"
+  },
+  "emotion_off": {
+    "runs": [
+      {
+        "label": "off_1",
+        "prompt_id": "9244ffb3-351e-4bea-b8e5-1cbbc415ed35",
+        "exec_ms": 2388,
+        "wall_ms": 2400.1,
+        "audio_s": 1.451,
+        "rtf": 1.645,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_1.wav"
+      },
+      {
+        "label": "off_2",
+        "prompt_id": "efad5703-c0df-473b-8907-3b73600de759",
+        "exec_ms": 4008,
+        "wall_ms": 4023.6,
+        "audio_s": 3.007,
+        "rtf": 1.333,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_2.wav"
+      },
+      {
+        "label": "off_3",
+        "prompt_id": "51c95fb7-c361-428d-a7de-959c25ed1b0b",
+        "exec_ms": 3344,
+        "wall_ms": 3811.0,
+        "audio_s": 2.473,
+        "rtf": 1.352,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_3.wav"
+      },
+      {
+        "label": "off_4",
+        "prompt_id": "1629f406-b109-4115-8f5d-8c2c99255ffa",
+        "exec_ms": 4070,
+        "wall_ms": 4085.4,
+        "audio_s": 3.309,
+        "rtf": 1.23,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_4.wav"
+      },
+      {
+        "label": "off_5",
+        "prompt_id": "e1fd165d-5137-4d27-8a0a-b111b715df0a",
+        "exec_ms": 4539,
+        "wall_ms": 4543.0,
+        "audio_s": 3.924,
+        "rtf": 1.157,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_5.wav"
+      },
+      {
+        "label": "off_6",
+        "prompt_id": "93c3b592-e891-4ef4-b79a-ffb13064439e",
+        "exec_ms": 5150,
+        "wall_ms": 5515.6,
+        "audio_s": 4.563,
+        "rtf": 1.129,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_6.wav"
+      },
+      {
+        "label": "off_7",
+        "prompt_id": "86d03fae-3d60-42b9-ab22-e7a28d299595",
+        "exec_ms": 5935,
+        "wall_ms": 5950.8,
+        "audio_s": 5.422,
+        "rtf": 1.095,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_7.wav"
+      },
+      {
+        "label": "off_8",
+        "prompt_id": "5bad03d2-9d76-4604-ab6f-49ccf557182b",
+        "exec_ms": 4950,
+        "wall_ms": 5308.1,
+        "audio_s": 4.249,
+        "rtf": 1.165,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/off_8.wav"
+      }
+    ],
+    "summary": {
+      "n": 8,
+      "exec_ms_min": 2388,
+      "exec_ms_median": 4304.5,
+      "exec_ms_p95_nearest_rank": 5935,
+      "exec_ms_max": 5935,
+      "rtf_median": 1.1975,
+      "rtf_max": 1.645
+    }
+  },
+  "emotion_on_runs": {
+    "runs": [
+      {
+        "label": "on_1",
+        "prompt_id": "029f2f3f-481f-4cdc-8a62-1cdb5e4c3d1b",
+        "exec_ms": 2399,
+        "wall_ms": 2408.7,
+        "audio_s": 1.428,
+        "rtf": 1.68,
+        "cached_nodes": [
+          [
+            "1"
+          ]
+        ],
+        "wav": "wav/on_1.wav"
+      },
+      {
+        "label": "on_2",
+        "prompt_id": "3352e215-db79-4db7-b682-379e2d739623",
+        "exec_ms": 4006,
+        "wall_ms": 4019.1,
+        "audio_s": 3.135,
+        "rtf": 1.278,
+        "cached_nodes": [
+          [
+            "1",
+            "2"
+          ]
+        ],
+        "wav": "wav/on_2.wav"
+      },
+      {
+        "label": "on_3",
+        "prompt_id": "8826e7d4-9435-4a08-8204-fde4575b4816",
+        "exec_ms": 3274,
+        "wall_ms": 3629.7,
+        "audio_s": 2.392,
+        "rtf": 1.369,
+        "cached_nodes": [
+          [
+            "1",
+            "2"
+          ]
+        ],
+        "wav": "wav/on_3.wav"
+      },
+      {
+        "label": "on_4",
+        "prompt_id": "f1b436a2-78d5-4f4d-bd5c-c9ce6a5467e2",
+        "exec_ms": 3655,
+        "wall_ms": 3675.9,
+        "audio_s": 2.844,
+        "rtf": 1.285,
+        "cached_nodes": [
+          [
+            "1",
+            "2"
+          ]
+        ],
+        "wav": "wav/on_4.wav"
+      },
+      {
+        "label": "on_5",
+        "prompt_id": "910bb2b1-f08c-4f9d-8a29-b8c0b4289f1c",
+        "exec_ms": 4799,
+        "wall_ms": 4814.2,
+        "audio_s": 4.133,
+        "rtf": 1.161,
+        "cached_nodes": [
+          [
+            "1",
+            "2"
+          ]
+        ],
+        "wav": "wav/on_5.wav"
+      },
+      {
+        "label": "on_6",
+        "prompt_id": "c194ccb5-87c3-48ad-9014-7cbefd668e40",
+        "exec_ms": 5139,
+        "wall_ms": 5537.9,
+        "audio_s": 4.551,
+        "rtf": 1.129,
+        "cached_nodes": [
+          [
+            "1",
+            "2"
+          ]
+        ],
+        "wav": "wav/on_6.wav"
+      },
+      {
+        "label": "on_7",
+        "prompt_id": "1759f920-f8e1-4225-8989-714e2f0d84dd",
+        "exec_ms": 4716,
+        "wall_ms": 4719.7,
+        "audio_s": 4.11,
+        "rtf": 1.147,
+        "cached_nodes": [
+          [
+            "1",
+            "2"
+          ]
+        ],
+        "wav": "wav/on_7.wav"
+      },
+      {
+        "label": "on_8",
+        "prompt_id": "110f30f1-3510-42dc-964b-a0179faee499",
+        "exec_ms": 4727,
+        "wall_ms": 4746.8,
+        "audio_s": 4.087,
+        "rtf": 1.157,
+        "cached_nodes": [
+          [
+            "1",
+            "2"
+          ]
+        ],
+        "wav": "wav/on_8.wav"
+      }
+    ],
+    "summary": {
+      "n": 8,
+      "exec_ms_min": 2399,
+      "exec_ms_median": 4361.0,
+      "exec_ms_p95_nearest_rank": 5139,
+      "exec_ms_max": 5139,
+      "rtf_median": 1.2195,
+      "rtf_max": 1.68
+    }
+  },
+  "vram_peaks_mib": {
+    "idle": {
+      "torch_reserved_mib": 0.0,
+      "device_used_mib": 507.25
+    },
+    "after_free": {
+      "torch_reserved_mib": 0.0,
+      "device_used_mib": 507.25
+    },
+    "cold_load": {
+      "torch_reserved_mib": 8736.0,
+      "device_used_mib": 8819.579023361206
+    },
+    "emotion_off": {
+      "torch_reserved_mib": 9184.0,
+      "device_used_mib": 9337.759984016418
+    },
+    "emotion_on": {
+      "torch_reserved_mib": 9152.0,
+      "device_used_mib": 9161.134938240051
+    },
+    "warm_repeat": {
+      "torch_reserved_mib": 9024.0,
+      "device_used_mib": 9078.47303390503
+    }
+  },
+  "vram_samples": 1230,
+  "vram_sample_errors": [],
+  "system_stats": {
+    "before": {
+      "system": {
+        "os": "linux",
+        "ram_total": 67501043712,
+        "ram_free": 62671790080,
+        "comfyui_version": "0.24.1",
+        "required_frontend_version": "1.44.19",
+        "installed_templates_version": "0.9.98",
+        "required_templates_version": "0.9.98",
+        "comfy_package_versions": [
+          {
+            "name": "comfyui-frontend-package",
+            "installed": "1.44.19",
+            "required": "1.44.19"
+          },
+          {
+            "name": "comfyui-workflow-templates",
+            "installed": "0.9.98",
+            "required": "0.9.98"
+          },
+          {
+            "name": "comfyui-embedded-docs",
+            "installed": "0.5.2",
+            "required": "0.5.2"
+          },
+          {
+            "name": "comfy-kitchen",
+            "installed": "0.2.10",
+            "required": "0.2.10"
+          },
+          {
+            "name": "comfy-aimdo",
+            "installed": "0.4.8",
+            "required": "0.4.8"
+          }
+        ],
+        "python_version": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+        "pytorch_version": "2.11.0+cu128",
+        "embedded_python": false,
+        "argv": [
+          "main.py",
+          "--listen",
+          "0.0.0.0",
+          "--port",
+          "8188",
+          "--disable-auto-launch",
+          "--disable-dynamic-vram",
+          "--reserve-vram",
+          "8"
+        ]
+      },
+      "devices": [
+        {
+          "name": "cuda:0 NVIDIA GeForce RTX 5090 : cudaMallocAsync",
+          "type": "cuda",
+          "index": 0,
+          "vram_total": 33668726784,
+          "vram_free": 33136836608,
+          "torch_vram_total": 0,
+          "torch_vram_free": 0
+        }
+      ]
+    },
+    "after_free": {
+      "system": {
+        "os": "linux",
+        "ram_total": 67501043712,
+        "ram_free": 62725779456,
+        "comfyui_version": "0.24.1",
+        "required_frontend_version": "1.44.19",
+        "installed_templates_version": "0.9.98",
+        "required_templates_version": "0.9.98",
+        "comfy_package_versions": [
+          {
+            "name": "comfyui-frontend-package",
+            "installed": "1.44.19",
+            "required": "1.44.19"
+          },
+          {
+            "name": "comfyui-workflow-templates",
+            "installed": "0.9.98",
+            "required": "0.9.98"
+          },
+          {
+            "name": "comfyui-embedded-docs",
+            "installed": "0.5.2",
+            "required": "0.5.2"
+          },
+          {
+            "name": "comfy-kitchen",
+            "installed": "0.2.10",
+            "required": "0.2.10"
+          },
+          {
+            "name": "comfy-aimdo",
+            "installed": "0.4.8",
+            "required": "0.4.8"
+          }
+        ],
+        "python_version": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+        "pytorch_version": "2.11.0+cu128",
+        "embedded_python": false,
+        "argv": [
+          "main.py",
+          "--listen",
+          "0.0.0.0",
+          "--port",
+          "8188",
+          "--disable-auto-launch",
+          "--disable-dynamic-vram",
+          "--reserve-vram",
+          "8"
+        ]
+      },
+      "devices": [
+        {
+          "name": "cuda:0 NVIDIA GeForce RTX 5090 : cudaMallocAsync",
+          "type": "cuda",
+          "index": 0,
+          "vram_total": 33668726784,
+          "vram_free": 33136836608,
+          "torch_vram_total": 0,
+          "torch_vram_free": 0
+        }
+      ]
+    },
+    "end": {
+      "system": {
+        "os": "linux",
+        "ram_total": 67501043712,
+        "ram_free": 60038549504,
+        "comfyui_version": "0.24.1",
+        "required_frontend_version": "1.44.19",
+        "installed_templates_version": "0.9.98",
+        "required_templates_version": "0.9.98",
+        "comfy_package_versions": [
+          {
+            "name": "comfyui-frontend-package",
+            "installed": "1.44.19",
+            "required": "1.44.19"
+          },
+          {
+            "name": "comfyui-workflow-templates",
+            "installed": "0.9.98",
+            "required": "0.9.98"
+          },
+          {
+            "name": "comfyui-embedded-docs",
+            "installed": "0.5.2",
+            "required": "0.5.2"
+          },
+          {
+            "name": "comfy-kitchen",
+            "installed": "0.2.10",
+            "required": "0.2.10"
+          },
+          {
+            "name": "comfy-aimdo",
+            "installed": "0.4.8",
+            "required": "0.4.8"
+          }
+        ],
+        "python_version": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+        "pytorch_version": "2.11.0+cu128",
+        "embedded_python": false,
+        "argv": [
+          "main.py",
+          "--listen",
+          "0.0.0.0",
+          "--port",
+          "8188",
+          "--disable-auto-launch",
+          "--disable-dynamic-vram",
+          "--reserve-vram",
+          "8"
+        ]
+      },
+      "devices": [
+        {
+          "name": "cuda:0 NVIDIA GeForce RTX 5090 : cudaMallocAsync",
+          "type": "cuda",
+          "index": 0,
+          "vram_total": 33668726784,
+          "vram_free": 24527948340,
+          "torch_vram_total": 8757706752,
+          "torch_vram_free": 341756468
+        }
+      ]
+    }
+  },
+  "sentences": [
+    "Sure, I can do that.",
+    "The job finished about ten minutes ago, and it passed.",
+    "That one is blocked on you, so here is the question.",
+    "I checked the logs on patrick and nothing restarted overnight.",
+    "Two of the three forex pairs came in, and the third one is still running on Mattie.",
+    "Before we change anything, I want to measure how fast it is, because nobody has timed it yet.",
+    "The short answer is yes, but the cost is about four hundred milliseconds before you hear the first word.",
+    "If that sounds right to you, I will start the agents now and come back on the call when the numbers land."
+  ],
+  "warmup_sentence": "Okay, let me pull that up for you right now."
+}
