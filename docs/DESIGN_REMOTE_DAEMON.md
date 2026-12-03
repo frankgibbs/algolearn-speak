@@ -1805,7 +1805,7 @@ Frank wants calls to feel more fluid (2026-12-02). This section measures each
 stage of one conversational turn and ranks the changes by seconds saved.
 14.2-14.7 are the measurement and the recommendation. 14.8 is what was built
 from them: the changes the owner does not hear (the chime not waited for, the
-two log lines), and early Whisper, built and held. The silence wait (rule 2 of 14.7) is
+two log lines), and early Whisper, built and rejected by the owner. The silence wait (rule 2 of 14.7) is
 unchanged: its length is the owner's decision.
 
 ### 14.2 Data (Verified)
@@ -1955,7 +1955,7 @@ Not ranked:
   listening time, not wait time. Shorter replies shorten the turn but, by
   the r = 0.09 above, do not speed Claude's part.
 
-### 14.8 Built (2026-12-02): the chime queued, two log lines; early Whisper held
+### 14.8 Built (2026-12-02): the chime queued, two log lines; early Whisper rejected
 
 Only the changes the owner does not hear. The silence wait stays 2.0 s and
 fixed; a shorter or adaptive wait (rule 2 of 14.7) needs the owner's
@@ -1980,20 +1980,22 @@ decision.
   "(b) end to reply ready", the gap from the "listen: ..." Whisper line to
   the listen's last log line.
 
-**Built, reviewed and held: early Whisper (rule 3 of 14.7).** The code is in
-`docs/patches/early-whisper.patch` (applies on top of this release; 588
-tests pass with it). It starts Whisper on the capture so far 1.0 s into the
-2.0 s silence wait (3.0 s into the 4.0 s enrol wait), uses that transcript
-when the silence runs on to the end event, drops it when speech resumes
-(cancelling a run not yet started), and on a failed capture waits for the
-run so no Whisper outlives the audio lock. Expected saving about 0.6 s per
-turn. An independent review found no blockers.
+**Early Whisper (rule 3 of 14.7): built, reviewed, not shipped.** It
+started Whisper on the capture so far 1.0 s into the 2.0 s silence wait and
+used that transcript when the silence ran on to the end event, for an
+expected saving of about 0.6 s per turn. An independent review found no
+blockers. It is in git history only (commits on the removed
+`latency-spec-whisper` branch, kept as `docs/patches/early-whisper.patch` in
+commit 50d9448 and removed after).
 
-Why it is held: Whisper would read the capture less the last 1.0 s of the
-silence wait, and that second is not always empty. Silero has a quiet band:
-a block scored from 0.35 up to the 0.5 threshold neither ends the silence nor
-counts as speech. So a soft trailing word in that last second (for example
-"...yeah, do that" said quietly), or one scored below 0.35, which Whisper
-hears today, would be missing from the transcript. That breaks the owner's
-condition that the transcript stay the same, so early Whisper ships only on
-his decision, which is recorded here once made.
+The risk it carried: Whisper would read the capture less the last 1.0 s of
+the silence wait, and that second is not always empty. Silero has a quiet
+band: a block scored from 0.35 up to the 0.5 threshold neither ends the
+silence nor counts as speech. So a soft trailing word in that last second,
+or one scored below 0.35, which Whisper hears today, would be missing from
+the transcript.
+
+**DECISION (Frank, 2026-12-02, call ~19:00 PT): early Whisper is rejected.**
+He thinks while he talks; the 2.0 s silence wait stays as it is, and turns
+stay as they are ("stick with turns"). This is a decision, not a measured
+property of the system.
