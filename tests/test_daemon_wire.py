@@ -25,7 +25,7 @@ import speak_protocol as proto  # noqa: E402
 import speak_server as client  # noqa: E402
 import speak_telegram as tg  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
-from test_hold import HEARD, SETTINGS, FakeEngines, temp_missed, temp_personas, temp_clips, temp_mood_baseline, temp_voiceprints  # noqa: E402
+from test_hold import HEARD, SETTINGS, FakeEngines, temp_missed, temp_personas, temp_clips, temp_mood, temp_voiceprints  # noqa: E402
 
 ID_A = {proto.FIELD_SESSION_ID: "session-a", proto.FIELD_PROJECT: "algolearn-speak"}
 ID_B = {proto.FIELD_SESSION_ID: "session-b", proto.FIELD_PROJECT: "algolearn-hedge"}
@@ -112,7 +112,7 @@ class HoldingLink:
 class DaemonCase(unittest.TestCase):
     def setUp(self):
         self.link = HoldingLink()
-        self.daemon = d.SpeakDaemon(self.link, FakeEngines([]), temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood_baseline(), SETTINGS, d.DebugControl(), port=0, http_port=0)
+        self.daemon = d.SpeakDaemon(self.link, FakeEngines([]), temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood(), SETTINGS, d.DebugControl(), port=0, http_port=0)
         self.daemon.start()
         self.addCleanup(self.daemon.stop)
         self.addr = ("127.0.0.1", self.daemon._server.server_address[1])
@@ -383,7 +383,7 @@ class TestSessionSwitchOverTheWire(unittest.TestCase):
     def setUp(self):
         self.link = TurnLink()
         self.engines = FakeEngines([])
-        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood_baseline(), SETTINGS, d.DebugControl(), port=0, http_port=0)
+        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood(), SETTINGS, d.DebugControl(), port=0, http_port=0)
         short_floor(self.daemon, self.link, 0.2)   # B's ops wait out A's floor (docs/DESIGN_FLOOR.md)
         self.daemon.start()
         self.addCleanup(self.daemon.stop)
@@ -460,7 +460,7 @@ class TestPersonasOverTheWire(unittest.TestCase):
     def setUp(self):
         self.link = TurnLink()
         self.engines = FakeEngines([])
-        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood_baseline(), SETTINGS, d.DebugControl(), port=0,
+        self.daemon = d.SpeakDaemon(self.link, self.engines, temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood(), SETTINGS, d.DebugControl(), port=0,
                                     http_port=0)
         self.daemon.start()
         self.addCleanup(self.daemon.stop)

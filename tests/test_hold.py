@@ -401,9 +401,19 @@ def temp_clips() -> spk.ReplyClips:
     return store
 
 
-def temp_mood_baseline() -> mood.Baseline:
-    """A mood baseline centred on MOOD_MEDIAN, spread 0.05 on every dimension."""
-    return mood.Baseline(dict(MOOD_MEDIAN), {k: 0.05 for k in mood.DIMENSIONS}, mood.BASELINE_MIN_CLIPS, "test")
+# The fakes' baseline thresholds: the old starting values, so the fakes' medians read neutral.
+MOOD_THRESHOLDS = {"a_hi": 1.0, "a_lo": -0.5, "a_tired": -1.0, "v_hi": 1.0, "v_lo": -1.0}
+
+
+def temp_mood() -> mood.Tagger:
+    """A mood baseline centred on MOOD_MEDIAN, spread 0.05 on every dimension, with a turn log in a
+    fresh temporary directory (removed with the log)."""
+    tmp = tempfile.mkdtemp(prefix="speak-mood-")
+    turns = mood.TurnLog.open(os.path.join(tmp, "mood_turns.jsonl"), zoneinfo.ZoneInfo("America/Los_Angeles"))
+    weakref.finalize(turns, shutil.rmtree, tmp, True)
+    baseline = mood.Baseline(dict(MOOD_MEDIAN), {k: 0.05 for k in mood.DIMENSIONS}, dict(MOOD_THRESHOLDS),
+                             mood.BASELINE_MIN_TURNS, 0, "test")
+    return mood.Tagger(baseline, turns)
 
 
 def temp_personas(record_event=lambda event, **fields: None) -> sp.PersonaStore:
@@ -566,7 +576,7 @@ for _name in ("speak", "listen", "converse", "call", "hang_up", "enrol_voice"):
 def locked_service(link, engines, settings: dict, record_event, personas: sp.PersonaStore | None = None) -> LockedService:
     """`personas` defaults to a fresh store whose events are not recorded (the link's event
     list stays the service's own)."""
-    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood_baseline(),
+    return LockedService(link, engines, personas if personas is not None else temp_personas(), temp_missed(), temp_voiceprints(), temp_clips(), temp_mood(),
                          settings, ServiceLock(record_event))
 
 
@@ -761,7 +771,8 @@ class TestPhraseSettings(unittest.TestCase):
                "SPEAK_VOICEPRINT_FILE": "/var/lib/speak/voiceprint.json",
                "SPEAK_PULSE_TARGET": "proxmox01.home.arpa:6743",
                "SPEAK_REPLY_CLIPS_DIR": "/var/lib/speak/replies", "SPEAK_REPLY_CLIPS_MAX_MB": "500",
-               "SPEAK_MOOD_BASELINE_FILE": "/var/lib/speak/mood_baseline.json"}
+               "SPEAK_MOOD_BASELINE_FILE": "/var/lib/speak/mood_baseline.json",
+               "SPEAK_MOOD_TURNS_FILE": "/var/lib/speak/mood_turns.jsonl"}
         with mock.patch.dict(os.environ, env):
             self.assertEqual(d.load_settings()["phrases"], {"hold on": proto.CMD_HOLD, "continue": proto.CMD_RESUME})
         env.pop("SPEAK_HOLD_PHRASE")

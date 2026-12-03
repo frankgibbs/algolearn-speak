@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zoneinfo
 from unittest import mock
 
 import numpy as np
@@ -22,7 +23,7 @@ import speak_mood as mood  # noqa: E402
 import speak_speakers as spk  # noqa: E402
 import speak_telegram_daemon as d  # noqa: E402
 from test_floor import FloorServiceCase  # noqa: E402
-from test_hold import HEARD, MOOD_LINE, MOOD_MEDIAN, temp_clips  # noqa: E402
+from test_hold import HEARD, MOOD_LINE, MOOD_MEDIAN, MOOD_THRESHOLDS, temp_clips  # noqa: E402
 
 SPREAD = 0.05
 
@@ -34,16 +35,38 @@ def raw_at(a: float, v: float, dom: float) -> dict[str, float]:
 
 
 def baseline() -> mood.Baseline:
-    return mood.Baseline(dict(MOOD_MEDIAN), {k: SPREAD for k in mood.DIMENSIONS}, mood.BASELINE_MIN_CLIPS, "t")
+    return mood.Baseline(dict(MOOD_MEDIAN), {k: SPREAD for k in mood.DIMENSIONS}, dict(MOOD_THRESHOLDS),
+                         mood.BASELINE_MIN_TURNS, 0, "t")
+
+
+def correction(at: str, allowed=("calm", "neutral")) -> mood.Correction:
+    return mood.Correction(at, frozenset(allowed), "not tired")
 
 
 class TestRules(unittest.TestCase):
+    T = MOOD_THRESHOLDS   # a_hi 1, a_lo -0.5, a_tired -1, v_hi 1, v_lo -1
+
     def test_first_match_wins(self):
-        cases = {(1.2, -0.6, 0.0): "frustrated", (1.2, 1.1, 0.0): "excited", (0.0, 1.0, 0.0): "amused",
-                 (-1.0, 0.0, -0.5): "tired", (-0.2, -1.0, 0.0): "sad", (-0.5, 0.0, 0.0): "calm",
-                 (0.0, 0.0, 0.0): "neutral", (0.9, -0.9, 0.0): "neutral", (-1.2, 1.5, -1.0): "amused"}
-        for (a, v, dom), label in cases.items():
-            self.assertEqual(mood.label_of(a, v, dom), label, (a, v, dom))
+        cases = {(1.2, 1.1): "excited", (1.2, -1.1): "angry", (1.2, -0.6): "frustrated", (0.0, 1.0): "amused",
+                 (-1.0, -1.0): "tired", (-1.2, 0.0): "calm", (-0.5, 0.0): "calm", (-0.2, -1.0): "sad",
+                 (0.0, 0.0): "neutral", (0.9, -0.9): "neutral", (-1.2, 1.5): "amused"}
+        for (a, v), label in cases.items():
+            self.assertEqual(mood.label_of(a, v, self.T), label, (a, v))
+
+    def test_high_arousal_never_reads_neutral(self):
+        # 2026-12-02: arousal +3.7, valence +0.3 (acted anger) read neutral under the release 1 rules.
+        for v in np.linspace(-4, 4, 81):
+            for a in (1.0, 3.7, 9.0):
+                self.assertIn(mood.label_of(a, float(v), self.T), ("excited", "angry", "frustrated"), (a, v))
+
+    def test_low_arousal_alone_is_calm_not_tired(self):
+        # A quiet, thinking voice: low arousal with ordinary valence is calm, however low the arousal.
+        self.assertEqual(mood.label_of(-6.0, 0.0, self.T), "calm")
+        self.assertEqual(mood.label_of(-6.0, -1.5, self.T), "tired")
+
+    def test_every_label_is_reachable(self):
+        got = {mood.label_of(a, v, self.T) for a in np.linspace(-3, 3, 25) for v in np.linspace(-3, 3, 25)}
+        self.assertEqual(got, set(mood.LABELS))
 
     def test_the_line_shows_arousal_and_valence(self):
         m = baseline().mood(raw_at(1.24, -0.66, 0.3))
@@ -79,28 +102,126 @@ class TestBaselineFile(unittest.TestCase):
 
     def test_load_refuses_bad_files(self):
         good = baseline().to_json()
-        bad = [({**good, "version": 2}, "version"), ({**good, "revision": "abc"}, "calibrate_mood"),
+        bad = [({**good, "version": 1}, "version"), ({**good, "revision": "abc"}, "calibrate_mood"),
                ({**good, "valence": {"median": 0.5, "spread": 0.0001}}, "under"),
                ({**good, "arousal": {"median": "x", "spread": 0.1}}, "finite"),
                ({k: v for k, v in good.items() if k != "dominance"}, "no dominance"),
-               ({**good, "clips": 5}, "at least"), ({k: v for k, v in good.items() if k != "made_at"}, "made_at")]
+               ({**good, "turns": 5}, "at least"), ({**good, "corrections": 99}, "corrections"),
+               ({k: v for k, v in good.items() if k != "made_at"}, "made_at"),
+               ({k: v for k, v in good.items() if k != "thresholds"}, "thresholds"),
+               ({**good, "thresholds": {**MOOD_THRESHOLDS, "a_hi": float("inf")}}, "finite"),
+               ({**good, "thresholds": {**MOOD_THRESHOLDS, "a_tired": 0.0}}, "order"),
+               ({**good, "thresholds": {**MOOD_THRESHOLDS, "extra": 1.0}}, "exactly")]
         for data, msg in bad:
             self.write(data)
             with self.assertRaisesRegex(ValueError, msg):
                 mood.Baseline.load(self.path)
 
-    def test_from_scores_needs_enough_clips_and_spread(self):
-        with self.assertRaisesRegex(ValueError, "at least"):
-            mood.Baseline.from_scores([raw_at(0, 0, 0)] * 5, "t")
-        with self.assertRaisesRegex(ValueError, "spread"):
-            mood.Baseline.from_scores([raw_at(0, 0, 0)] * mood.BASELINE_MIN_CLIPS, "t")
 
-    def test_from_scores_is_median_and_scaled_mad(self):
+class TestRecalibrate(unittest.TestCase):
+    def turns(self, n=200, seed=0):
+        rng = np.random.default_rng(seed)
+        return [raw_at(*rng.normal(0, 1, 3)) for _ in range(n)]
+
+    def test_needs_enough_turns_and_spread(self):
+        with self.assertRaisesRegex(ValueError, "at least"):
+            mood.recalibrate([raw_at(0, 0, 0)] * 5, [], "t")
+        with self.assertRaisesRegex(ValueError, "spread"):
+            mood.recalibrate([raw_at(0, 0, 0)] * mood.BASELINE_MIN_TURNS, [], "t")
+
+    def test_median_spread_and_quantile_thresholds(self):
         scores = [{"arousal": x, "valence": 2 * x, "dominance": 3 * x} for x in np.linspace(0.0, 1.0, 21)]
-        b = mood.Baseline.from_scores(scores, "t")
+        b, moves = mood.recalibrate(scores, [], "t")
         self.assertAlmostEqual(b.median["arousal"], 0.5)
         self.assertAlmostEqual(b.spread["arousal"], mood.MAD_SCALE * 0.25)
         self.assertAlmostEqual(b.spread["dominance"], mood.MAD_SCALE * 0.75)
+        za = [(s["arousal"] - 0.5) / b.spread["arousal"] for s in scores]
+        self.assertAlmostEqual(b.thresholds["a_hi"], float(np.quantile(za, 1 - mood.TAIL)))
+        self.assertAlmostEqual(b.thresholds["a_tired"], float(np.quantile(za, mood.TIRED_TAIL)))
+        self.assertEqual((moves, b.turns, b.corrections), ([], 21, 0))
+
+    def test_corrected_turns_read_as_he_said(self):
+        turns = self.turns()
+        b0, _ = mood.recalibrate(turns, [], "t")
+        quiet = [t for t in turns if b0.mood(t).label in ("tired", "sad", "frustrated", "angry")][:6]
+        self.assertTrue(quiet)
+        corrected = [(t, correction(f"t{i}")) for i, t in enumerate(quiet)]
+        b, moves = mood.recalibrate(turns, corrected, "t")
+        self.assertTrue(moves)
+        for t, _c in corrected:
+            self.assertIn(b.mood(t).label, ("calm", "neutral"))
+        self.assertEqual(b.corrections, len(corrected))
+        mood.check_thresholds(b.thresholds, "t")
+
+    def test_a_correction_only_shrinks_labels(self):
+        turns = self.turns()
+        b0, _ = mood.recalibrate(turns, [], "t")
+        (tired,) = [t for t in turns if b0.mood(t).label == "tired"][:1]
+        b, moves = mood.recalibrate(turns, [(tired, correction("x"))], "t")
+        self.assertEqual([m["moved"] for m in moves], ["a_tired"])
+        self.assertLess(b.thresholds["a_tired"], b0.thresholds["a_tired"])
+        self.assertEqual({k: v for k, v in b.thresholds.items() if k != "a_tired"},
+                         {k: v for k, v in b0.thresholds.items() if k != "a_tired"})
+
+    def test_the_seed_and_corrections_give_the_installed_thresholds(self):
+        # data/mood: the 2026-12-02 tutoring call's 21 corrected turns all read calm or neutral.
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "mood")
+        turns, corrected = calibrate_mood.frank_turns([os.path.join(root, "turns_seed.jsonl")],
+                                                      mood.read_corrections(os.path.join(root, "corrections.json")))
+        b, _moves = mood.recalibrate(turns, corrected, "t")
+        self.assertEqual(len(corrected), 21)
+        self.assertEqual({b.mood(t).label for t, _c in corrected} - {"calm", "neutral"}, set())
+        acted = {"arousal": 0.7357, "valence": 0.5253, "dominance": 0.7246}   # 18:59:35, the acted anger
+        self.assertIn(b.mood(acted).label, ("excited", "angry", "frustrated"))
+
+
+class TestCorrectionsAndTurnLog(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def write(self, name, data) -> str:
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+        return path
+
+    def test_corrections_are_checked(self):
+        ok = {"at": "a", "allowed": ["calm", "neutral"], "said": "x"}
+        self.assertEqual(mood.read_corrections(self.write("c.json", [ok])),
+                         [mood.Correction("a", frozenset({"calm", "neutral"}), "x")])
+        for data, msg in [({}, "list"), ([ok, ok], "repeated"), ([{**ok, "allowed": ["calm"]}], "neutral"),
+                          ([{**ok, "allowed": ["neutral", "grumpy"]}], "labels"), ([{"at": "a"}], "exactly"),
+                          ([{**ok, "said": ""}], "said")]:
+            with self.assertRaisesRegex(ValueError, msg):
+                mood.read_corrections(self.write("c.json", data))
+
+    def test_the_log_appends_raw_scores_and_reads_back(self):
+        path = os.path.join(self.dir, "turns.jsonl")
+        log = mood.TurnLog.open(path, zoneinfo.ZoneInfo("America/Los_Angeles"))
+        m = baseline().mood(raw_at(-2, 0, -2))
+        line = log.record("c:1", spk.OWNER, m, baseline())
+        log.record("c:1", "not Frank", baseline().mood(raw_at(0, 0, 0)), baseline())
+        (first, second) = mood.read_turns(path)
+        self.assertEqual(first, line)
+        self.assertEqual((first["speaker"], first["mood"], first["baseline"]), (spk.OWNER, "calm", "t"))
+        self.assertAlmostEqual(first["arousal"], MOOD_MEDIAN["arousal"] - 2 * SPREAD)
+        self.assertEqual(second["speaker"], "not Frank")
+        with self.assertRaisesRegex(ValueError, "no scores"):
+            log.record("c:1", spk.OWNER, mood.Mood(mood.TOO_SHORT), baseline())
+
+    def test_a_bad_line_stops_the_read(self):
+        path = self.write("t.jsonl", '{"at": "a", "speaker": "Frank", "arousal": 0.5, "valence": 0.5}\n')
+        with self.assertRaisesRegex(ValueError, "finite"):
+            mood.read_turns(path)
+
+    def test_a_turn_in_two_logs_or_an_unmatched_correction_stops_the_baseline(self):
+        line = json.dumps({"at": "a", "speaker": spk.OWNER, **raw_at(0, 0, 0)}) + "\n"
+        one, two = self.write("1.jsonl", line), self.write("2.jsonl", line)
+        with self.assertRaisesRegex(ValueError, "another turn log"):
+            calibrate_mood.frank_turns([one, two], [])
+        with self.assertRaisesRegex(ValueError, "match no turn"):
+            calibrate_mood.frank_turns([one], [correction("b")])
 
 
 class TestSpanAndWindows(unittest.TestCase):
@@ -148,17 +269,13 @@ class TestWithMood(unittest.TestCase):
 
 
 class TestCalibrate(unittest.TestCase):
-    def test_shares_and_over_share(self):
+    def test_shares_cover_every_label(self):
         rng = np.random.default_rng(0)
-        scores = [raw_at(*rng.normal(0, 1, 3)) for _ in range(40)]
-        clips = [(f"c{i}.wav", None, None) for i in range(len(scores))]
-        with mock.patch.object(mood, "speech_span", return_value=(None, 2.0)):
-            it = iter(scores)
-            b, got, shares = calibrate_mood.calibrate(clips, lambda span: next(it), "t")
-        self.assertEqual(len(got), len(scores))
-        self.assertAlmostEqual(sum(shares.values()), 1.0)
+        turns = [raw_at(*rng.normal(0, 1, 3)) for _ in range(40)]
+        b, _ = mood.recalibrate(turns, [], "t")
+        shares = calibrate_mood.shares(b, turns)
+        self.assertAlmostEqual(sum(shares.values()), 1.0, places=2)
         self.assertEqual(set(shares), set(mood.LABELS))
-        self.assertEqual(calibrate_mood.over_share({"amused": 0.3, "neutral": 0.6, "calm": 0.5}), ["amused"])
 
 
 class TestDaemonMood(FloorServiceCase):
@@ -186,8 +303,22 @@ class TestDaemonMood(FloorServiceCase):
         (fields,) = [f for e, f in self.link.events if e == spk.LABEL_EVENT]
         self.assertIsNone(fields["mood"])
 
-    def test_the_baseline_file_is_required(self):
+    def test_a_scored_reply_goes_to_the_turn_log(self):
+        self.svc.listen(self.req(), 120, 2.0, 45)
+        (turn,) = mood.read_turns(self.svc.mood.turns.path)
+        self.assertEqual((turn["speaker"], turn["mood"], turn["baseline"]), (spk.OWNER, "neutral", "test"))
+        self.assertEqual({k: turn[k] for k in mood.DIMENSIONS}, MOOD_MEDIAN)
+
+    def test_a_turn_log_failure_keeps_the_line(self):
+        self.svc.mood.turns.path = os.path.join(self.svc.mood.turns.path, "no-such-dir", "x.jsonl")
+        with self.assertLogs("speak.daemon", "ERROR"):
+            self.assertEqual(self.svc.listen(self.req(), 120, 2.0, 45)["text"], HEARD)
+        (failed,) = [f for e, f in self.link.events if e == mood.MOOD_TURN_FAILED_EVENT]
+        self.assertIn("Error", failed["error"])
+
+    def test_the_baseline_and_turn_files_are_required(self):
         self.assertIn("SPEAK_MOOD_BASELINE_FILE", d.REQUIRED_SPEAK_ENV)
+        self.assertIn("SPEAK_MOOD_TURNS_FILE", d.REQUIRED_SPEAK_ENV)
 
 
 if __name__ == "__main__":

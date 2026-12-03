@@ -99,7 +99,8 @@ REQUIRED_TELEGRAM_ENV = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_SESSI
 REQUIRED_SPEAK_ENV = ("SPEAK_KOKORO_MODEL", "SPEAK_VOICE", "SPEAK_SPEED", "SPEAK_WHISPER_MODEL",
                       "SPEAK_LANGUAGE", "SPEAK_QUIET_HOURS", "SPEAK_HOLD_PHRASE", "SPEAK_RESUME_PHRASE",
                       "SPEAK_PERSONAS_FILE", "SPEAK_MISSED_CALLS_FILE", "SPEAK_VOICEPRINT_FILE", "SPEAK_PULSE_TARGET",
-                      "SPEAK_REPLY_CLIPS_DIR", "SPEAK_REPLY_CLIPS_MAX_MB", "SPEAK_MOOD_BASELINE_FILE", "TZ")
+                      "SPEAK_REPLY_CLIPS_DIR", "SPEAK_REPLY_CLIPS_MAX_MB", "SPEAK_MOOD_BASELINE_FILE",
+                      "SPEAK_MOOD_TURNS_FILE", "TZ")
 BIND_HOST = "0.0.0.0"   # open to the LAN by design (owner decision 4); no auth, no TLS
 WHISPER_HTTP_PORT = 9000   # the retired whisper-service's port, so its clients need no change
 TRANSCRIBE_TOOL = "transcribe"   # how status names an HTTP transcription holding the audio lock
@@ -646,7 +647,7 @@ class SpeakService:
     (take_floor where the turn moves, yield_floor where an op gives the floor up)."""
 
     def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls,
-                 voiceprints: spk.VoiceprintStore, clips: spk.ReplyClips, mood_baseline: mood.Baseline, settings: dict,
+                 voiceprints: spk.VoiceprintStore, clips: spk.ReplyClips, mood_tagger: mood.Tagger, settings: dict,
                  lock: AudioLock) -> None:
         self.link = link
         self.engines = engines
@@ -654,7 +655,7 @@ class SpeakService:
         self.missed = missed
         self.voiceprints = voiceprints
         self.clips = clips   # every labelled reply's audio, for recalibration (design 12.8)
-        self.mood_baseline = mood_baseline   # Frank's baseline for the input mood line (design 13.3)
+        self.mood = mood_tagger   # Frank's baseline and the turn log, for the input mood line (design 13.3)
         self._authenticated_call: str | None = None   # the call key with a verified Frank reply (12.7)
         self.lock = lock
         self.quiet_hours = settings["SPEAK_QUIET_HOURS"]
@@ -918,24 +919,27 @@ class SpeakService:
         verified = scored_owner and all(c["passed"] for c in labelled.checks)
         log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
                  authenticated, list(labelled.checks))
-        text, mood_fields = self._read_mood(call, audio, segments, labelled.text)
+        text, mood_fields = self._read_mood(call, audio, segments, labelled.text, labelled.label)
         self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
                                verified=verified, checks=list(labelled.checks), **mood_fields)
         self._keep_clip(call, audio, segments, text, labelled, authenticated, verified, mood_fields)
         self._learn_voice(call, audio, segments, verified)
         return text
 
-    def _read_mood(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str) -> tuple[str, dict]:
+    def _read_mood(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str,
+                   speaker: str) -> tuple[str, dict]:
         """The reply's mood (DECISION (Frank, 2026-12-02), design 13.3), on the same captured
         audio as the speaker label, and its fields for LABEL_EVENT and the clip: mood, arousal,
         valence, dominance (z-scores) and mood_ms. The mood line is display-only decoration: a
         failure here is logged as a warning and recorded as MOOD_FAILED_EVENT, the line is
         dropped (mood None in the fields) and `text` (the labelled transcript) is returned
-        without it; on success it is returned with the line under the speaker line."""
+        without it; on success it is returned with the line under the speaker line. A scored
+        reply is appended to the turn log with `speaker` (design 13.6); a failed write there is
+        logged and recorded as MOOD_TURN_FAILED_EVENT and the line is kept."""
         t0 = time.time()
         try:
             reply_mood = mood.read_mood(audio, segments, tg.PRE_ROLL_SECONDS, self.engines.mood_scores,
-                                        self.mood_baseline)
+                                        self.mood.baseline)
             with_line = mood.with_mood(text, reply_mood)
         except Exception as e:
             log.warning("mood: scoring this reply failed; the mood line is dropped: %s: %s", type(e).__name__, e,
@@ -944,6 +948,12 @@ class SpeakService:
             return text, {"mood": None, **{k: None for k in mood.DIMENSIONS}, "mood_ms": None}
         mood_ms = round((time.time() - t0) * 1000, 1)
         log.info("listen: mood %s in %.0f ms (raw %s)", reply_mood.line(), mood_ms, reply_mood.raw)
+        if reply_mood.raw is not None:
+            try:
+                self.mood.turns.record(call, speaker, reply_mood, self.mood.baseline)
+            except Exception as e:
+                log.exception("mood: logging this reply to the turn log failed")
+                self.link.record_event(mood.MOOD_TURN_FAILED_EVENT, call=call, error=f"{type(e).__name__}: {e}")
         return with_line, {**reply_mood.fields(), "mood_ms": mood_ms}
 
     def _keep_clip(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str,
@@ -1547,7 +1557,7 @@ class SpeakDaemon:
     """Owns the link, the engines, the audio lock, the TCP server and the HTTP whisper API."""
 
     def __init__(self, link, engines: Engines, personas: PersonaStore, missed: MissedCalls,
-                 voiceprints: spk.VoiceprintStore, clips: spk.ReplyClips, mood_baseline: mood.Baseline, settings: dict,
+                 voiceprints: spk.VoiceprintStore, clips: spk.ReplyClips, mood_tagger: mood.Tagger, settings: dict,
                  debug: DebugControl,
                  port: int = proto.DAEMON_PORT, on_restart: Callable[[str], None] | None = None,
                  http_port: int = WHISPER_HTTP_PORT) -> None:
@@ -1555,7 +1565,7 @@ class SpeakDaemon:
         self.personas = personas
         self.missed = missed
         self.lock = AudioLock(link.record_event)
-        self.service = SpeakService(link, engines, personas, missed, voiceprints, clips, mood_baseline, settings,
+        self.service = SpeakService(link, engines, personas, missed, voiceprints, clips, mood_tagger, settings,
                                     self.lock)
         self.port = port
         self.http_port = http_port
@@ -1777,8 +1787,11 @@ def main() -> None:
         PersonaStore.check_dir(settings["SPEAK_PERSONAS_FILE"])
         # Before the engines load: a missing or invalid baseline stops the daemon at once (design 13.3).
         mood_baseline = mood.Baseline.load(settings["SPEAK_MOOD_BASELINE_FILE"])   # missing or invalid: the daemon stops
-        log.info("mood baseline: %d clips, made %s, %s", mood_baseline.clips, mood_baseline.made_at,
-                 {k: (round(mood_baseline.median[k], 3), round(mood_baseline.spread[k], 3)) for k in mood.DIMENSIONS})
+        log.info("mood baseline: %d turns (%d corrected), made %s, %s, thresholds %s", mood_baseline.turns,
+                 mood_baseline.corrections, mood_baseline.made_at,
+                 {k: (round(mood_baseline.median[k], 3), round(mood_baseline.spread[k], 3)) for k in mood.DIMENSIONS},
+                 {k: round(v, 2) for k, v in mood_baseline.thresholds.items()})
+        mood_turns = mood.TurnLog.open(settings["SPEAK_MOOD_TURNS_FILE"], settings["tz"])   # not appendable: the daemon stops
         engines = Engines(settings["SPEAK_KOKORO_MODEL"], settings["SPEAK_WHISPER_MODEL"], settings["SPEAK_LANGUAGE"])
         engines.load(settings["SPEAK_VOICE"], settings["SPEAK_SPEED"])
         pulse = tg.PulseSender(*settings["pulse_target"])   # resolved once; a bad name stops the daemon here
@@ -1791,7 +1804,8 @@ def main() -> None:
                                                SPEAKER_REVISION)
         clips = spk.ReplyClips.open(settings["SPEAK_REPLY_CLIPS_DIR"], settings["SPEAK_REPLY_CLIPS_MAX_MB"] * 1024 * 1024,
                                     settings["tz"])
-        daemon = SpeakDaemon(link, engines, personas, missed, voiceprints, clips, mood_baseline, settings, debug,
+        daemon = SpeakDaemon(link, engines, personas, missed, voiceprints, clips, mood.Tagger(mood_baseline, mood_turns),
+                             settings, debug,
                              on_restart=restart)
         daemon.start()
         stop.wait()

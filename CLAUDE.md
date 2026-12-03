@@ -58,10 +58,14 @@ section 12): `[speaker: Frank]`, `[speaker: not Frank]`, `[speaker: mixed]`
 unverified (<why>)]` (no voiceprint, too little speech, a model error; never
 Frank by default). Other voices are returned, never dropped; only Frank's
 voice gives instructions. The next line is the mood line (owner decision
-2026-12-02, design section 13.3), e.g. `[mood: tired (arousal -1.3, valence
+2026-12-02, design section 13.3), e.g. `[mood: calm (arousal -1.9, valence
 -0.4)]` or `[mood: too short]`: his tone read from his voice against his
-baseline (`SPEAK_MOOD_BASELINE_FILE`, written by `scripts/calibrate_mood.py`),
-display only; a per-reply scoring failure drops the line and logs a warning. The daemon's status op reply (not the `status` tool)
+baseline (`SPEAK_MOOD_BASELINE_FILE`), display only; a per-reply scoring
+failure drops the line and logs a warning. Mood is learnt from his real
+replies, never an acted session (owner decision 2026-12-02, design 13.6):
+every scored reply's raw scores go to `SPEAK_MOOD_TURNS_FILE`, and
+`scripts/calibrate_mood.py baseline` re-derives the baseline and thresholds
+weekly from those turns plus his corrections in `data/mood/corrections.json`. The daemon's status op reply (not the `status` tool)
 carries the enrolment (`voiceprint`).
 
 Every `speak`/`listen`/`converse` result, and an answered `call`, ends with

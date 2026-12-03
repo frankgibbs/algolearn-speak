@@ -1460,30 +1460,37 @@ existing WavLM features.**
 
 **Decision: scores are read against Frank's own baseline.** People's neutral
 voices differ, so a raw score means little.
-- A one-off calibration script scores the kept reply clips (13.2) that are
-  labelled Frank. It writes the median and spread of each dimension to
-  `mood_baseline.json` in the speak_state volume.
+- The baseline is learnt from his real turns (13.6, DECISION 2026-12-02,
+  amended): the median and spread of each dimension over his logged turns,
+  and the label thresholds, written to `mood_baseline.json` in the
+  speak_state volume by `scripts/calibrate_mood.py baseline`.
 - At run time each reply becomes three z-scores against that baseline.
 - If the file is missing, the daemon fails to load. There is no default
   baseline.
 
-**Decision: the label set and the rules.** The first rule that matches wins.
-`a` is the arousal z-score, `v` valence and `d` dominance.
+**Decision: the label set and the rules** (amended 2026-12-02, 13.6). The
+first rule that matches wins. `a` is the arousal z-score and `v` the valence
+z-score. The five thresholds live in the baseline file and are re-derived
+from his real turns.
 
 | Label | Rule |
 |---|---|
-| frustrated | a >= +1 and v <= -0.5 |
-| excited | a >= +1 and v >= +1 |
-| amused | v >= +1 |
-| tired | a <= -1 and d <= -0.5 |
-| sad | v <= -1 and a < 0 |
-| calm | a <= -0.5 |
+| excited | a >= a_hi and v >= v_hi |
+| angry | a >= a_hi and v <= v_lo |
+| frustrated | a >= a_hi (any other valence) |
+| amused | v >= v_hi |
+| tired | a <= a_tired and v <= v_lo |
+| calm | a <= a_lo |
+| sad | v <= v_lo |
 | neutral | anything else |
 
-- These thresholds are the builder's starting values. The calibration run
-  prints the share of Frank's kept clips that lands in each label. If any label
-  other than neutral and calm takes more than 25% of them, the thresholds are
-  retuned before release, and the change is recorded in this section.
+- High arousal never reads neutral: at or above `a_hi` a reply is excited,
+  angry or frustrated by its valence.
+- Low arousal alone is calm. Tired needs low valence too, and arousal past
+  `a_tired` (at or below `a_lo`).
+- Dominance is scored and logged but is in no rule: on his 75 real turns of
+  2026-12-02 it tracks arousal (correlation 0.95).
+- How the thresholds are set is in 13.6 (recalibration).
 - A reply shorter than 1.0 s of speech gets `[mood: too short]`.
 
 **Decision: the header.** The emotion line comes right after the speaker line,
@@ -1491,7 +1498,7 @@ inside the transcript text, so the protocol stays at version 4:
 
 ```
 [speaker: Frank]
-[mood: tired (arousal -1.3, valence -0.4)]
+[mood: calm (arousal -1.9, valence -0.4)]
 <words>
 ```
 
@@ -1508,6 +1515,9 @@ inside the transcript text, so the protocol stays at version 4:
 - The `LABEL_EVENT` record gets `mood`, `arousal`, `valence`, `dominance` and
   `mood_ms`.
 - `_keep_clip` writes the same fields into the clip's .json.
+- Each scored reply (any speaker) is appended to the turn log (13.6) with its
+  raw scores; a failed write there keeps the line and records
+  `mood_turn_failed`.
 - The model loads and warms in `Engines.load` (speak_engines.py:150-178) beside
   the speaker model. A load failure stops the daemon.
 
@@ -1786,16 +1796,88 @@ measured properties of the system.
   in speak_state), a required setting. The file carries a version, the model and
   its revision; a file for another model or revision, under 20 clips, or with a
   spread under 0.001 is refused. The calibration script refuses to overwrite a
-  file and exits 2 without writing when a label passes the 25% share.
-- The baseline clips were kept before Whisper segments became word-timed
-  (12.7, third amendment, commit 33440b5); live replies are now scored on the
-  tighter word-timed span. The baseline is re-run once enough word-timed clips
-  are kept, with the same script.
+  file. (Release 1 also exited 2 when a label passed a 25% share; that check
+  went with the fixed thresholds, below.)
+- The release 1 baseline clips were kept before Whisper segments became
+  word-timed (12.7, third amendment, commit 33440b5). The recalibrated
+  baseline below replaces it.
 - Installing the baseline follows the voiceprint precedent: `docker cp` into the
   volume while no call is connected; the daemon reads it at start.
 - `Engines.load` times 20 passes on 2 to 30 s of audio after warming, and logs
   p50, p95 and max with GPU memory allocated and reserved. Live per-reply timing
   is `mood_ms` in each `LABEL_EVENT` record (`call_debug`).
+
+**DECISION (Frank, 2026-12-02 call): mood is learnt from his real replies.**
+This is a decision, not a measured property of the system.
+- There is no acted calibration session. The thresholds are re-set over time
+  from the distribution of his real turns.
+
+**Builder decisions (recalibration, 2026-12-02), carrying out that decision.**
+- Every scored reply (any speaker) is appended to the turn log,
+  `SPEAK_MOOD_TURNS_FILE` (`/var/lib/speak/mood_turns.jsonl` in
+  speak_state), a required setting. Each line holds `at`, `call`, `speaker`,
+  the raw arousal, valence and dominance, the label shown, and the baseline it
+  was read against. Why a new file: the reply clips are pruned at 500 MB and
+  their sidecars hold only z-scores against the baseline of the day, so they
+  cannot carry the history. The log is never pruned (about 250 bytes a turn).
+- His corrections are ground truth, kept in the repo in
+  `data/mood/corrections.json`: each names a turn by its `at`, the labels he
+  allows for it, and what he said. A correction must allow neutral.
+- `scripts/calibrate_mood.py baseline` runs on a workstation. It reads the
+  seed (`data/mood/turns_seed.jsonl`: the 131 kept clips of 2026-12-02 from
+  before the turn log existed, scored on the CPU) and a `docker cp` of the
+  turn log. It keeps the turns labelled Frank and writes the baseline
+  (version 2):
+  - Median and spread (1.4826 x MAD) of each dimension over his turns.
+  - Thresholds start at quantiles of his z-scores: `a_hi` and `v_hi` at the
+    85th percentile, `a_lo` and `v_lo` at the 15th, `a_tired` at the 7.5th.
+  - While a corrected turn reads as a label he ruled out, that label's edge
+    moves 0.05 past it: `a_hi` up for excited, angry and frustrated; `v_hi`
+    up for amused; `a_tired` down for tired; `a_lo` down for calm; `v_lo`
+    down for sad. A move only shrinks a label, so the loop ends.
+- Cadence: the PM runs it weekly, on Monday at the 06:00 prep, and also after
+  each new correction from Frank. Installing follows the voiceprint
+  precedent: `docker cp` the new file over `SPEAK_MOOD_BASELINE_FILE` while
+  no call is connected, then restart the daemon, which reads the file at
+  start.
+
+**Verified facts (2026-12-02 defects, from the Loki log of `speak-telegram`
+and the kept clips).**
+- At 18:59:35 PT an acted angry line ("I've had it with you...") scored
+  arousal +3.7, valence +0.3 and read neutral: the release 1 rules had no
+  label for high arousal with valence between -0.5 and +1.
+- On the tutoring call (call `ecea8eca:1`, 18:58 to 19:41 PT) his replies read
+  tired on 20 turns, at arousal -1.3 to -6.0, and frustrated once (19:22:02,
+  arousal +1.5, valence -1.1). At 19:22:50 he said: "The emotion is
+  incorrect. I'm not tired or frustrated." He was calm and focused, working
+  the math in his head. Those 21 turns are the corrections, each allowing
+  calm or neutral. The release 1 baseline's spreads (arousal 0.052, from 31
+  clips) were narrower than his real spread, so a quiet voice gave extreme
+  negative arousal, and tired matched on arousal and dominance alone.
+- The acted test lines at 18:59:02 and 18:59:35 read "unverified (under the
+  Frank threshold)" because of speaker verification, not mood: the call was
+  not yet authenticated (the first reply had 1.6 s of speech, too little to
+  verify), and the chunks scored 0.926 and 0.932 against ACCEPT 0.955 and
+  0.959 (between REJECT 0.80 and ACCEPT). The first natural long reply, at
+  19:00:39 (0.987), authenticated the call.
+
+**Recalibration record (2026-12-02, 75 turns labelled Frank, 21 corrected).**
+
+| Dimension | Median | Spread (1.4826 x MAD) |
+|---|---|---|
+| arousal | 0.5317 | 0.0681 |
+| valence | 0.5067 | 0.0938 |
+| dominance | 0.5548 | 0.0504 |
+
+- Thresholds: `a_hi` +1.42, `a_lo` -1.71, `a_tired` -2.45, `v_hi` +1.04,
+  `v_lo` -1.78. The corrections moved `a_hi` (from +0.67, past the 19:22:02
+  turn), `v_lo` (from -1.23, same turn) and `a_tired` (from -2.32, past
+  19:39:42).
+- All 21 corrected turns now read calm (10) or neutral (11). The acted line
+  of 18:59:35 reads frustrated (arousal +3.0, valence +0.2 against this
+  baseline).
+- Shares of his 75 turns: neutral 60.0%, calm 16.0%, amused 14.7%, frustrated
+  5.3%, sad 2.7%, excited 1.3%, angry and tired 0.
 
 ## 14. Where a call turn's time goes (measured 2026-12-02)
 

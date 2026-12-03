@@ -32,6 +32,7 @@ services:
       SPEAK_REPLY_CLIPS_DIR: /var/lib/speak/replies   # each reply's audio + scores, for recalibration (design 12.8)
       SPEAK_REPLY_CLIPS_MAX_MB: "500"                # hard cap on the clips; the oldest are removed past it
       SPEAK_MOOD_BASELINE_FILE: /var/lib/speak/mood_baseline.json   # Frank's mood baseline (design 13.3); missing: the daemon stops
+      SPEAK_MOOD_TURNS_FILE: /var/lib/speak/mood_turns.jsonl   # every scored reply's raw mood scores, for recalibrating (design 13.6)
       SPEAK_PULSE_TARGET: proxmox01.home.arpa:6743   # case lights pulse with the persona's voice (lan/gpu/case-fan-loop/DESIGN-voice-pulse.md)
     volumes:
       - speak_models:/root/.cache/huggingface   # models download once, not on every rebuild
