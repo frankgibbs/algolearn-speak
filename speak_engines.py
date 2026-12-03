@@ -3,7 +3,8 @@ daemon (docs/DESIGN_REMOTE_DAEMON.md section 6).
 
 - TTS: kokoro's reference PyTorch `KPipeline` (hexgrad/Kokoro-82M), fp32 on the GPU.
 - STT: faster-whisper (CTranslate2) large-v3-turbo, compute_type float32 on the GPU,
-  greedy decoding, no built-in VAD (Silero has already gated the audio).
+  greedy decoding, no built-in VAD (Silero has already gated the audio), and no prompt from
+  the previous window (WHISPER_OPTIONS).
 
 Owner decision 2026-10-15: both models run at full precision. No CPU fallback:
 `device="cuda"` raises when no GPU is visible, and a model that loads in any other
@@ -121,6 +122,15 @@ class SpeakerEmbedder:
         if out.shape != (EMBEDDING_DIM,):
             raise RuntimeError(f"{SPEAKER_MODEL} returned an embedding of shape {out.shape}, not ({EMBEDDING_DIM},)")
         return out
+
+
+# Whisper's decoding options for every transcription (transcribe, transcribe_timed): greedy, no
+# built-in VAD (Silero has already gated the audio), and condition_on_previous_text off.
+# docs/DESIGN_REMOTE_DAEMON.md 16.1: with the previous window's text as the prompt, Whisper's
+# no-speech probability on a capture's trailing silence falls to about 0, so the no-speech gate
+# (no_speech_threshold 0.6) cannot drop that window; the temperature fallback then samples text
+# for it and the prompt repeats it ("So maybe I'll see you next time." six times, 2026-12-02 19:05).
+WHISPER_OPTIONS = {"beam_size": 1, "vad_filter": False, "condition_on_previous_text": False}
 
 
 def word_span(segment: Any) -> tuple[float, float, str]:
@@ -307,7 +317,7 @@ class Engines:
     def transcribe(self, audio: np.ndarray) -> str:
         """16 kHz mono float32 -> text. Used by the hold check and by the daemon's POST / (port 9000).
         No word timing: nothing here needs the times, and the hold check is latency-bound."""
-        segments, _info = self._whisper.transcribe(audio, language=self.language, beam_size=1, vad_filter=False)
+        segments, _info = self._whisper.transcribe(audio, language=self.language, **WHISPER_OPTIONS)
         return "".join(s.text for s in segments).strip()
 
     def transcribe_timed(self, audio: np.ndarray) -> list[tuple[float, float, str]]:
@@ -317,8 +327,8 @@ class Engines:
         (speak_speakers), and the label's rules are about seconds of speech
         (docs/DESIGN_REMOTE_DAEMON.md 12.7, third amendment): without word timing the spans are
         padded, a 0.3 s "Yes." came back as 0.0 to 2.0 s."""
-        segments, _info = self._whisper.transcribe(audio, language=self.language, beam_size=1, vad_filter=False,
-                                                   word_timestamps=True)
+        segments, _info = self._whisper.transcribe(audio, language=self.language, word_timestamps=True,
+                                                   **WHISPER_OPTIONS)
         return [word_span(s) for s in segments]
 
     def embed(self, audio: np.ndarray) -> np.ndarray:

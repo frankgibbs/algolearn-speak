@@ -72,7 +72,9 @@ REJECT = 0.80
 # checked alone, so that a sentence of a clearly different voice joined to the owner's never takes
 # his label: under REJECT it is "not Frank"; otherwise it carries the chunk's label (a sentence
 # alone is too short to hold to ACCEPT: 12.4, 2 s is 34% false "not Frank" at 0.934).
-SEGMENT_MIN_SECONDS = 2.0
+# 3.0, not 2.0 (design 16.2): scored alone, Frank's own 2 to 3 s sentences fell under REJECT
+# (0.765 on the 2026-12-02 evening call) while every one of 3 s or more held 0.859 or more.
+SEGMENT_MIN_SECONDS = 3.0
 # Enrolment: a window whose leave-one-out score is under this (the 3 s equal-error point) is off
 # the voice and left out of the voiceprint.
 ENROL_WINDOW_MIN_SCORE = 0.91

@@ -2191,3 +2191,115 @@ choices, not measured properties of the system:
   A client older than this change raises "speak daemon sent an unknown
   interruption: {...}" on an interrupt, and that message includes the
   unspoken text. Restarting the session loads the new client.
+
+## 16. Transcription defects of the 2026-12-02 evening call (fix, no new decision)
+
+Call `2c2d1642` (key `ecea8eca:1`), about 18:58 to 19:41 PT, after the word
+timing of 12.7 (third amendment) was deployed at 18:41. Frank was alone, on
+AirPods. Evidence is the reply clips of that call (12.8) and the container
+log in Loki (`container="speak-telegram"`), replayed on the Mac with the same
+models on the CPU (faster-whisper 1.2.1 large-v3-turbo fp32; WavLM
+`microsoft/wavlm-base-plus-sv`) against the live voiceprint (version 2,
+source `reply_clips`). The fixes change two settings; the 0.80 REJECT floor,
+the ACCEPT table and the VAD settings are unchanged.
+
+### 16.1 Whisper's repeated phrase on trailing silence
+
+**Symptom.** The 19:05:37 reply (clip `20261203T030538036959Z-0008`) ended
+with "So maybe I'll see you next time." six times, spanning 66.62 to 68.9 s
+of a 69.5 s capture. Frank had not said it.
+
+**Root cause (Verified).** The capture (`speak_telegram.py` `_capture`, the
+`return np.concatenate(blocks)` at line 1646) returns everything through the
+end of Silero's silence wait, so every capture ends in up to `silence_seconds`
+of quiet; on this call the tail after 67.0 s is digital silence (-90 to
+-180 dB, exact zeros: the AirPods/Telegram path sends nothing). listen's
+Whisper call ran with faster-whisper's default
+`condition_on_previous_text=True`: each 30 s window is prompted with the text
+already decoded. Replayed on the clip, that prompt drives Whisper's
+no-speech probability on the silent last window to about 0.000, so the
+no-speech gate (it drops a window only above `no_speech_threshold` 0.6 with a
+low log probability) cannot drop it; the decode then fails the log-probability
+check, the temperature fallback samples text at temperature 1.0 (local replay:
+"Thank you." twice, avg log prob -1.77), and the prompt carries the sampled
+phrase into the next segment, which repeats it.
+- Turning `condition_on_previous_text` off on the same audio gave the clean
+  transcript with nothing after the last word.
+- Trimming the trailing silence alone (cutting the capture at Silero's
+  silence start plus 0.3 s) did not fix it: the short last window still
+  produced "Like it's here." and "Bye." at temperature 1.0. So the trim is
+  not built.
+- Not the VAD settings: Silero ended the capture correctly; the defect is in
+  how Whisper decodes the quiet that the capture is designed to contain.
+- No phrase blocklist: the text is never filtered.
+
+**Fix.** `speak_engines.WHISPER_OPTIONS` (`speak_engines.py:133`) holds the
+decoding options of both Whisper paths, `transcribe` (line 317: the hold
+check and POST /) and `transcribe_timed` (line 323: listen): `beam_size` 1,
+`vad_filter` off (as before) and `condition_on_previous_text` off (new).
+Each window is decoded on its own audio, so a silent window keeps its high
+no-speech probability and is dropped. Cost: a window no longer sees the
+previous window's words, which only matters for captures over 30 s (one
+window per 30 s); on the reply clips of the 2026-12-02 calls, each clip plus
+2 s of silence was transcribed both ways (results in 16.3).
+
+### 16.2 Frank's own sentences labelled "not Frank"
+
+**Symptom.** Two replies on the tutoring part of the call read
+"[speaker: mixed]" with a "not Frank" line though Frank was alone: "It's
+three greens and three reds." (19:26:20, clip `...-0033`) and "So I'm going
+to need to say that again." (19:27:11, clip `...-0034`).
+
+**Root cause (Verified).** Inside a chunk that passes, `label_transcript`
+(`speak_speakers.py:228`) scores each sentence of at least
+`SEGMENT_MIN_SECONDS` alone, and one under REJECT (0.80) reads "not Frank".
+That minimum was 2.0 s, but the floor evidence of 12.7 holds only for 3 s or
+more: Frank's chunks of 3 s or more never scored under 0.858. With word
+timing, a 2 to 3 s span is 2 to 3 s of actual speech, and an x-vector from
+that little speech varies too much to hold to 0.80.
+- "It's three greens and three reds." was a 2.64 s sentence scored alone at
+  0.764 on the call (0.765 re-scored), inside a reply whose other checks
+  scored 0.861 to 0.914.
+- "So I'm going to need to say that again." was logged as a 2.24 s sentence
+  at 0.799. Its span started at capture 0.0, so it included the 0.5 s
+  pre-roll (`PRE_ROLL_SECONDS`, `speak_telegram.py:70`); its words are 1.74 s
+  (clip time 0.0 to 1.74). The pre-roll lifted it over the old 2 s minimum.
+- Re-scored, every word-timed sentence of the evening call (49 clips, 132
+  sentences of 1 s or more), alone, against the live print: under 2 s, 8 of
+  31 under 0.80 (lowest 0.431, the hallucinated phrase); 2 to 3 s, 1 of 22
+  under 0.80 (0.765, "It's three greens and three reds."; next lowest 0.820);
+  3 to 4 s, 0 of 17 (lowest 0.870); 4 s and more, 0 of 62 (lowest 0.859).
+- The pre-roll is not otherwise a cause: re-scoring 52 first chunks without
+  their 0.5 s pre-roll changed the score by -0.0006 on average (CPU and GPU
+  agree to 0.0007 on the same span). `label_transcript` still scores from
+  capture time 0; that is unchanged.
+
+**Fix.** `SEGMENT_MIN_SECONDS` is 3.0 (`speak_speakers.py:77`), equal to
+`MIN_CHUNK_SECONDS`: a sentence is scored alone only at the length the floor
+was measured on. Both replies above, and the 14:26 reply of 12.7 whose 2.94 s
+sentence of Frank's scored 0.785, now read Frank (replayed in
+`tests/test_hold.py` and `tests/test_speakers.py`). The REJECT floor stays at
+0.80: no sentence or chunk of 3 s or more of Frank's has scored under it.
+
+Consequence: another voice's sentence of under 3 s joined into a chunk that
+passes as Frank's now takes the chunk's label; before, it was checked from
+2 s. A reply of another voice alone is still a chunk, scored and "not Frank"
+under REJECT from 2 s of speech (`MIN_VERIFY_SECONDS`). How often a
+stranger's 2 to 3 s sentence inside a chunk of Frank's would have scored
+under REJECT is not measured; the change rests on Frank's side of the
+evidence above.
+
+### 16.3 Whisper with and without the previous-text prompt on the reply clips
+
+Measured 2026-12-02 on the Mac (CPU, fp32, the daemon's options otherwise):
+55 reply clips of the 2026-12-02 calls (34 from the morning, 21 from the
+evening call), each with 2.0 s of digital silence appended, transcribed with
+the prompt on and off.
+- Neither setting produced text in the appended silence on these 55 clips:
+  the hallucination needs a silent window the prompt has primed, which these
+  did not form. The 19:05:37 clip, replayed alone as in 16.1, is the case
+  that does.
+- The transcripts were identical (ignoring case and punctuation) on 52 of
+  the 55 clips. The 7 words that differ out of 1335 are name and filler
+  choices ("Kano" or "Connell", "intertwine" or "entwined", a dropped or
+  added "and", "that", "is the", "I'm"); none is a hallucination either way.

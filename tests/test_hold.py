@@ -1281,30 +1281,32 @@ class TestCallAuthentication(HoldServiceCase):
         # authenticated, so five later replies read unverified or mixed. Same segments, scores
         # in the order they were taken. DECISION (Frank, 2026-12-02, about 14:45 PT): the Frank
         # reply authenticates the call; every later reply is still scored; the grey-zone and
-        # too-short ones read Frank; only the sentence under REJECT (0.785) reads "not Frank".
+        # too-short ones read Frank. Design 16.2: his own sentences shorter than
+        # SEGMENT_MIN_SECONDS (3 s) are no longer scored alone, so the 2.94 s sentence that
+        # scored 0.785 (and read "not Frank") and the 2.12 s and 2.38 s ones take their chunk's
+        # label, and every reply after the first reads Frank.
         texts = self.replay([
-            ([(0.0, 1.4), (2.46, 3.66), (4.24, 7.82), (7.92, 10.04)], [0.921, 0.932, 0.928, 0.894]),
-            ([(0.0, 1.88), (2.02, 5.56), (5.72, 6.68), (6.88, 8.22), (8.78, 9.94)], [0.955, 0.933, 0.943]),
+            ([(0.0, 1.4), (2.46, 3.66), (4.24, 7.82), (7.92, 10.04)], [0.921, 0.932, 0.928]),
+            ([(0.0, 1.88), (2.02, 5.56), (5.72, 6.68), (6.88, 8.22), (8.78, 9.94)], [0.955, 0.943]),
             ([(0.0, 5.08)], [0.946]),
             ([(0.0, 1.58)], [0.921]),
             ([(0.0, 0.26)], []),
-            ([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)], [0.953, 0.905, 0.866, 0.858, 0.785]),
+            ([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)], [0.953, 0.866, 0.858]),
             ([(0.0, 1.42)], []),
         ])
         self.assertTrue(texts[0].startswith("[speaker: unverified (under the Frank threshold"), texts[0])
         events = [f for e, f in self.link.events if e == spk.LABEL_EVENT]
-        self.assertEqual([c["score"] for c in events[1]["checks"]], [0.955, 0.933, 0.943])
-        self.assertEqual([c["passed"] for c in events[1]["checks"]], [True, False, False])
-        self.assertEqual([c["score"] for c in events[0]["checks"]], [0.921, 0.932, 0.928, 0.894])
-        for i in (1, 2, 3, 4, 6):
+        self.assertEqual([c["score"] for c in events[1]["checks"]], [0.955, 0.943])
+        self.assertEqual([c["passed"] for c in events[1]["checks"]], [True, False])
+        self.assertEqual([c["score"] for c in events[0]["checks"]], [0.921, 0.932, 0.928])
+        for i in (1, 2, 3, 4, 5, 6):
             self.assertTrue(texts[i].startswith("[speaker: Frank]\n"), texts[i])
-        self.assertEqual(texts[5], f"[speaker: mixed]\n{MOOD_LINE}\nFrank: s0. s1. s2.\nnot Frank: s3.")
         # The grey-zone replies were scored on the authenticated call; the short ones were not.
         self.assertEqual([[c["score"] for c in f["checks"]] for f in events[2:]],
-                         [[0.946], [0.921], [], [0.953, 0.905, 0.866, 0.858, 0.785], []])
+                         [[0.946], [0.921], [], [0.953, 0.866, 0.858], []])
         self.assertEqual(self.labels(), [("unverified (under the Frank threshold, not clearly another voice)", False, False),
                                          (spk.OWNER, False, False), (spk.OWNER, True, False), (spk.OWNER, True, False),
-                                         (spk.OWNER, True, False), (spk.MIXED, True, False), (spk.OWNER, True, False)])
+                                         (spk.OWNER, True, False), (spk.OWNER, True, False), (spk.OWNER, True, False)])
         self.assertEqual(self.svc._authenticated_call, self.svc.key(self.link.info()["generation"]))
 
     def replay_whisper(self, replies) -> list[str]:
@@ -1345,7 +1347,7 @@ class TestCallAuthentication(HoldServiceCase):
               (19.5, 21.5, " I would expect the 10 year to rise more.", [(19.66, 21.38)]),
               (21.5, 29.5, " And when it doesn't, I would say, like I would say that's unhealthy.", [(21.4, 29.6)]),
               (29.5, 31.5, " I'm not sure if that's the word.", [(30.54, 31.48)])],
-             [0.955, 0.874, 0.944, 0.942, 0.947, 0.937, 0.966, 0.965]),
+             [0.955, 0.944, 0.942, 0.947, 0.937, 0.966, 0.965]),   # the 2.82 s first sentence is not scored alone (16.2)
             ([(0.0, 2.0, " Yeah, now it's fine.", [(0.0, 0.16), (0.58, 0.74)])], []),
             ([(0.0, 2.0, " Yes.", [(0.0, 0.46)])], []),
             ([(0.0, 2.0, " No.", [(1.34, 1.46)])], []),
@@ -1382,7 +1384,7 @@ class TestCallAuthentication(HoldServiceCase):
         self.hear(self.near(0.5))                                # not Frank
         self.assertTrue(self.replay([([(0.0, 1.0)], [])])[0].startswith("[speaker: Frank]"))   # too short: not verified
         texts = self.replay([([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)],
-                              [0.99, 0.99, 0.99, 0.99, 0.5])])  # mixed: passing chunks, one sentence under REJECT
+                              [0.99, 0.99, 0.5])])  # mixed: passing chunks, the 3.14 s sentence under REJECT
         self.assertTrue(texts[0].startswith("[speaker: mixed]"), texts[0])
         self.hear(FAKE_VOICE)                                    # verified on the authenticated call
         self.assertEqual(offered, [True, False, False, False, False, True])
