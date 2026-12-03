@@ -1336,3 +1336,237 @@ Limits:
   and refinement now needs accept_for(3 s) = 0.957 against the anchor. A new
   enrolment needs a new calibration run.
 - Rollback: restore `voiceprint.json.0722-backup` and revert the ACCEPT table.
+
+## 13. Emotional speech, both directions (owner request 2026-12-02)
+
+### 13.1 What the owner asked
+
+On the 2026-12-02 call, Frank asked how to add emotion in both directions, so that
+the agent can speak with emotion and he can speak to it with emotion. He agreed to
+a design for both halves:
+- **Output:** the agent's voice carries a mood that can change from sentence to
+  sentence.
+- **Input:** every reply he gives carries an emotion tag (for example calm,
+  frustrated, amused or tired). The tag is read from the audio itself, not from
+  the words, and shown in the reply header the same way as `[speaker: ...]`.
+
+### 13.2 Where it fits (Verified, file:line at commit 5a14f97)
+
+- TTS is Kokoro-82M (`kokoro==0.9.4`, pyproject daemon extra). It runs as
+  `KPipeline(lang_code="a", ...)` (speak_engines.py:160) and must be fp32
+  (:166).
+- A voice is `Voice(pack, speed)` (speak_engines.py:75-82): a blended voice pack
+  plus a speed. Kokoro takes nothing else. It has no emotion tags, no instruction
+  prompt and no reference audio.
+- Speech is synthesized one sentence at a time. `synthesize_segments`
+  (speak_engines.py:237-257) calls `voice_of()` before each sentence and then
+  calls `self._kokoro(sentence, voice=voice.pack, speed=voice.speed, ...)` at
+  :250. `_speak` (speak_telegram_daemon.py:785) passes `voice_of` as
+  `lambda: self._voice(speaker.project)` (:800). A persona change already lands
+  on the next sentence. A per-sentence mood would use the same hook.
+- `plain()` (speak_telegram_daemon.py:772-777) removes `` ` * _ # > | `` and
+  keeps square brackets. A bracketed tag therefore reaches the engine untouched,
+  and today Kokoro would read it aloud.
+- `_listen` (speak_telegram_daemon.py:880-921) labels each reply after the ear
+  chime: `label_transcript` (:900), the `LABEL_EVENT` record (:917),
+  `_keep_clip` (:919) and `return labelled.text` (:921). The speaker header is
+  part of the transcript text (`header()`, speak_speakers.py:125-126), so the
+  wire protocol stayed at `PROTOCOL_VERSION = 4` (speak_protocol.py:67).
+- `ReplyClips` (speak_speakers.py:711) keeps every reply's audio and scores in
+  `SPEAK_REPLY_CLIPS_DIR`. On 2026-12-02 the directory held 186 files: a .wav
+  and a .json for each of 93 replies.
+- `_INSTRUCTIONS` in speak_server.py:500-565 is 4090 characters long. Its cap
+  is 4096 (`check_instructions_length`, :568). The speaker rule therefore lives
+  in `_SPEAKER_NOTE` (:647), a tool-description note, and the mood rules in this
+  section go there too.
+- Repo rule (CLAUDE.md:888): "No fallback engines. One STT, one TTS, one VAD.
+  Failures raise."
+- **GPU state (Verified, nvidia-smi on patrick, 2026-12-02):**
+
+  | GPU | Card | Used / total | Holder |
+  |---|---|---|---|
+  | GPU0 | RTX 3060 | 5431 / 12288 MiB | speak daemon, 5422 MiB |
+  | GPU1 | RTX 2070 | 6626 / 8192 MiB | ring-vision-llm |
+  | GPU2 | RTX 3060 | 1 / 12288 MiB | gpuq pool |
+
+  Mattie (gpuq) is a VM on the QNAP and has no GPU.
+- **NAS archive (Verified, 2026-12-02):** `/share/models/comfyui-archive/` holds
+  no TTS or SER model. Its only audio model is
+  `audio_encoders/whisper_large_v3_encoder_fp16.safetensors`.
+- **Measured (daemon log of the 2026-12-02 calls):**
+  - Kokoro: `first_audio_ms` is 69 to 149 ms. `produce_ms` is 56 to 158 ms per
+    segment, for segments of 1.6 to 10.5 s of audio.
+  - Whisper: 0.5 to 0.6 s for replies of 3 to 5 s.
+  - Speaker check: 0.00 to 0.09 s.
+
+### 13.3 Input: an emotion line on every reply
+
+**Decision: a separate pretrained dimensional SER model, not a head on the
+existing WavLM features.**
+- `microsoft/wavlm-base-plus-sv` (`SPEAKER_MODEL`, speak_engines.py:46) outputs
+  an x-vector trained to identify the speaker regardless of how they sound. That
+  training pushes emotion out of the embedding. A head on top of it would also
+  need labelled emotional speech from Frank, which does not exist.
+- A categorical model (emotion2vec+: angry, disgusted, fearful, happy, neutral,
+  other, sad, surprised, unknown) has no class for tired, amused or frustrated.
+- A dimensional model gives arousal, valence and dominance scores. Frank's words
+  map onto those, and the scores can be read against his own baseline.
+- Model: `audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim`, loaded with
+  `transformers` (already in uv.lock). It runs fp32 on GPU0 in the daemon, next
+  to the speaker model. No new container. Unverified, read before build: its
+  output order, its 16 kHz input expectation, its pinned revision, its licence
+  (believed CC-BY-NC-SA-4.0, which covers this personal, non-commercial use) and
+  its VRAM (estimated about 1.3 GB at fp32, inside GPU0's free 6.8 GB).
+
+**Decision: scores are read against Frank's own baseline.** People's neutral
+voices differ, so a raw score means little.
+- A one-off calibration script scores the kept reply clips (13.2) that are
+  labelled Frank. It writes the median and spread of each dimension to
+  `mood_baseline.json` in the speak_state volume.
+- At run time each reply becomes three z-scores against that baseline.
+- If the file is missing, the daemon fails to load. There is no default
+  baseline.
+
+**Decision: the label set and the rules.** The first rule that matches wins.
+`a` is the arousal z-score, `v` valence and `d` dominance.
+
+| Label | Rule |
+|---|---|
+| frustrated | a >= +1 and v <= -0.5 |
+| excited | a >= +1 and v >= +1 |
+| amused | v >= +1 |
+| tired | a <= -1 and d <= -0.5 |
+| sad | v <= -1 and a < 0 |
+| calm | a <= -0.5 |
+| neutral | anything else |
+
+- These thresholds are the builder's starting values. The calibration run
+  prints the share of Frank's kept clips that lands in each label. If any label
+  other than neutral and calm takes more than 25% of them, the thresholds are
+  retuned before release, and the change is recorded in this section.
+- A reply shorter than 1.0 s of speech gets `[mood: too short]`.
+
+**Decision: the header.** The emotion line comes right after the speaker line,
+inside the transcript text, so the protocol stays at version 4:
+
+```
+[speaker: Frank]
+[mood: tired (arousal -1.3, valence -0.4)]
+<words>
+```
+
+- A `[speaker: mixed]` reply gets one mood for the whole reply. The audio is not
+  split per speaker for mood.
+- The mood is display only. It never gates an instruction, a persona change or
+  a call action.
+- `_SPEAKER_NOTE` tells the model that the mood line is a cue for tone, read
+  from his voice and not his words, and that it can be wrong.
+
+**Decision: where it runs.**
+- `_listen` scores the mood after `label_transcript` (:900) and before the
+  `LABEL_EVENT` record, on the same captured audio.
+- The `LABEL_EVENT` record gets `mood`, `arousal`, `valence`, `dominance` and
+  `mood_ms`.
+- `_keep_clip` writes the same fields into the clip's .json.
+- The model loads and warms in `Engines.load` (speak_engines.py:150-178) beside
+  the speaker model. A load failure stops the daemon.
+
+**Latency (Estimate):** one wav2vec2-large forward pass on a 3 to 10 s clip on a
+3060 takes about 20 to 60 ms. That adds to the 0.5 to 0.6 s Whisper already
+takes, and nothing runs in parallel. Build check: measure `mood_ms` on 20 kept
+clips on GPU0. The release target is p95 at or under 100 ms.
+
+### 13.4 Output: a mood per sentence
+
+**Decision: Kokoro cannot do this, so the output half needs a new TTS engine.**
+- Per-mood Kokoro voice blends or speeds were rejected. They change the timbre
+  or the pace, not the emotion, and would make a persona sound like a different
+  person.
+
+**Decision: the new engine replaces Kokoro. It does not run beside it.** This
+keeps the repo's "one TTS" rule (CLAUDE.md:888) as it stands.
+
+**Candidates.** Every claim in this table is Unverified, read before build. It
+comes from model cards read on 2026-12-02 and earlier knowledge.
+
+| Engine | Emotion control | Voice identity | Notes |
+|---|---|---|---|
+| Qwen3-TTS 1.7B CustomVoice (Apache-2.0) | Natural-language instruction per call ("amused, light") | 9 preset speakers, 2 English-native (Ryan, Aiden). VoiceDesign builds a voice from a text description. | Streaming. The card claims 97 ms end to end. Instruction control is on the 1.7B CustomVoice and VoiceDesign models only. The Base (cloning) models have none. |
+| IndexTTS2 | 8-dimension emotion vector, emotion reference audio or emotion text | Zero-shot clone from a reference clip | Already makes Jaidyn's voice on claude-bot (192.168.86.88). Autoregressive, so likely the slowest first audio of the three. |
+| Chatterbox original (MIT, 500M) | `exaggeration` and `cfg_weight` knobs | Clone from a reference clip | The repo says it is retired and unmaintained since August 2026. Every output carries a Perth watermark. Turbo (350M) has `[laugh]`/`[chuckle]` tags and no documented exaggeration. |
+
+**Decision: personas keep their identity through the swap.**
+- An engine that clones (IndexTTS2, Chatterbox) gets one reference clip per
+  persona: 10 s of that persona's current Kokoro blend, rendered once before the
+  swap and stored in speak_state.
+- For Qwen3-TTS, each persona gets a VoiceDesign description written from its
+  current voice. Persona voice consistency across calls is a bake-off criterion.
+- The persona registry's `voice` field (speak_personas.py:117-140, a Kokoro blend)
+  changes to that engine's voice reference. That change is made in
+  docs/DESIGN_PERSONAS.md when the engine is adopted.
+
+**Decision: the bake-off.**
+- One script, `bench/tts_bakeoff.py`, runs as a gpuq job submitted to all hosts.
+  It never runs in the speak container.
+- Each candidate reads the same 40 sentences, 5 in each output mood, in the two
+  most-used persona voices.
+- It measures `first_audio_ms`, the real-time factor, peak VRAM at fp32 and
+  bf16, and speaker-similarity to the persona's reference clip (the daemon's
+  WavLM embedder).
+- It writes the WAVs to the NAS for Frank to listen to.
+- **Pass:**
+  - first-audio p95 at or under 400 ms on a 3060;
+  - peak VRAM inside GPU0's free 6.8 GB together with the SER model;
+  - persona similarity at or above 0.85;
+  - Frank hears the moods as the intended moods.
+- The fastest engine that passes is adopted.
+- The production precision follows the owner decision of 2026-10-15 (full
+  precision, fp32) unless the owner changes it.
+
+**Decision: the mood tag format.**
+- The model writes `[mood: amused]` at the start of a sentence. That mood holds
+  for the following sentences until the next tag.
+- The tag set is neutral, calm, warm, amused, excited, serious, concerned, sad.
+- Text with no tag is spoken neutral.
+- An unknown mood raises a ValueError before anything is spoken or dialed. The
+  persona ValueError works the same way.
+- A new `split_moods(text) -> list[tuple[str, str]]` sits beside
+  `split_sentences` (speak_engines.py:64). `_speak` runs it before `plain()`, so
+  the tags never reach the engine as text.
+- `synthesize_segments` takes the (mood, sentence) pairs. The engine wrapper
+  maps each mood to the engine's control:
+  - Qwen3-TTS: an instruction string.
+  - IndexTTS2: an emotion vector.
+  - Chatterbox: `exaggeration` and `cfg_weight`.
+- The same parsed text feeds the hold/continue replay cache, so a sentence
+  replayed after "continue" keeps its mood.
+- The greeting and switch announcements (`synthesize`, speak_engines.py:259)
+  parse tags the same way.
+- The protocol stays at version 4: the tags travel inside `text`.
+
+**Decision: order of deployment.**
+- The daemon with tag parsing ships first.
+- The `_SPEAKER_NOTE` mood-tag rule in speak_server.py ships after it. A client
+  that tells the model to write tags would otherwise reach an old daemon, and
+  Kokoro would read the tag aloud.
+
+### 13.5 Releases
+
+1. **Input mood.** Calibration script, SER in the daemon, header line,
+   `LABEL_EVENT` and clip fields, `_SPEAKER_NOTE` text. No engine change.
+   - Gate: unit tests in a local venv;
+   - `mood_ms` p95 at or under 100 ms;
+   - an independent code review;
+   - then deploy (`docker compose up --build -d` on patrick).
+2. **TTS bake-off.** The gpuq job and the WAVs for Frank. No change to the
+   daemon.
+3. **Engine swap and mood tags.** The winner replaces Kokoro in `Engines`.
+   - Persona voices are re-expressed as above.
+   - `split_moods`, the daemon ships, then the client note ships.
+   - Gate: tests, an independent review, and one live call.
+   - Rollback: redeploy the last Kokoro image. The persona registry keeps the
+     Kokoro blends in a `.pre-mood` backup.
+
+Every downloaded model is copied into the NAS archive
+(`comfyui-archive/audio_tts/` or `comfyui-archive/audio_ser/`), so a rebuild
+restores it from the NAS and does not download it again.
