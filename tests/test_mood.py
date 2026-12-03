@@ -3,6 +3,8 @@ the [mood: ...] line in the daemon's replies, and a per-reply failure dropping t
 
 from __future__ import annotations
 
+import collections
+import datetime
 import json
 import os
 import shutil
@@ -163,16 +165,57 @@ class TestRecalibrate(unittest.TestCase):
         self.assertEqual({k: v for k, v in b.thresholds.items() if k != "a_tired"},
                          {k: v for k, v in b0.thresholds.items() if k != "a_tired"})
 
+    def test_angry_ruled_out_but_frustrated_allowed_moves_valence_not_a_hi(self):
+        turns = self.turns()
+        b0, _ = mood.recalibrate(turns, [], "t")
+        (angry,) = [t for t in turns if b0.mood(t).label == "angry"][:1]
+        b, moves = mood.recalibrate(turns, [(angry, correction("x", ("frustrated", "neutral")))], "t")
+        self.assertEqual([m["moved"] for m in moves], ["v_lo"])
+        self.assertEqual(b.mood(angry).label, "frustrated")
+        self.assertEqual(b.thresholds["a_hi"], b0.thresholds["a_hi"])
+
+    def test_excited_ruled_out_but_frustrated_allowed_moves_v_hi(self):
+        turns = self.turns()
+        b0, _ = mood.recalibrate(turns, [], "t")
+        (excited,) = [t for t in turns if b0.mood(t).label == "excited"][:1]
+        b, moves = mood.recalibrate(turns, [(excited, correction("x", ("frustrated", "neutral")))], "t")
+        self.assertEqual([m["moved"] for m in moves], ["v_hi"])
+        self.assertEqual(b.mood(excited).label, "frustrated")
+
+    def test_a_correction_without_neutral_or_with_an_unknown_label_is_refused(self):
+        turns = self.turns()
+        for allowed in (("calm",), ("neutral", "grumpy")):
+            with self.assertRaisesRegex(ValueError, "must be labels"):
+                mood.recalibrate(turns, [(turns[0], correction("x", allowed))], "t")
+
+    def test_tied_scores_give_a_clear_starting_quantile_error(self):
+        # 46% tied at the median: the spread is fine but the 85th percentile is the median.
+        turns = [raw_at(-1, -1, -1)] * 40 + [raw_at(0, 0, 0)] * 46 + [raw_at(1, 1, 1)] * 14
+        with self.assertRaisesRegex(ValueError, "starting quantiles"):
+            mood.recalibrate(turns, [], "t")
+
     def test_the_seed_and_corrections_give_the_installed_thresholds(self):
         # data/mood: the 2026-12-02 tutoring call's 21 corrected turns all read calm or neutral.
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "mood")
         turns, corrected = calibrate_mood.frank_turns([os.path.join(root, "turns_seed.jsonl")],
                                                       mood.read_corrections(os.path.join(root, "corrections.json")))
         b, _moves = mood.recalibrate(turns, corrected, "t")
-        self.assertEqual(len(corrected), 21)
+        self.assertEqual((len(turns), len(corrected)), (75, 21))
         self.assertEqual({b.mood(t).label for t, _c in corrected} - {"calm", "neutral"}, set())
+        corrected_labels = collections.Counter(b.mood(t).label for t, _c in corrected)
+        self.assertEqual(dict(corrected_labels), {"calm": 10, "neutral": 11})
         acted = {"arousal": 0.7357, "valence": 0.5253, "dominance": 0.7246}   # 18:59:35, the acted anger
-        self.assertIn(b.mood(acted).label, ("excited", "angry", "frustrated"))
+        self.assertEqual(b.mood(acted).label, "frustrated")
+        # The recalibration record in docs/DESIGN_REMOTE_DAEMON.md 13.6.
+        self.assertEqual({k: round(v, 2) for k, v in b.thresholds.items()},
+                         {"a_hi": 1.42, "a_lo": -1.71, "a_tired": -2.45, "v_hi": 1.04, "v_lo": -1.78})
+        self.assertEqual({k: round(v, 4) for k, v in b.median.items()},
+                         {"arousal": 0.5317, "valence": 0.5067, "dominance": 0.5548})
+        self.assertEqual({k: round(v, 4) for k, v in b.spread.items()},
+                         {"arousal": 0.0681, "valence": 0.0938, "dominance": 0.0504})
+        shares = {k: v for k, v in calibrate_mood.shares(b, turns).items() if v}
+        self.assertEqual(shares, {"neutral": 0.6, "calm": 0.16, "amused": 0.147, "frustrated": 0.053,
+                                  "sad": 0.027, "excited": 0.013})
 
 
 class TestCorrectionsAndTurnLog(unittest.TestCase):
@@ -215,11 +258,20 @@ class TestCorrectionsAndTurnLog(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finite"):
             mood.read_turns(path)
 
-    def test_a_turn_in_two_logs_or_an_unmatched_correction_stops_the_baseline(self):
+    def test_a_torn_last_line_is_named(self):
+        line = json.dumps({"at": "a", "speaker": spk.OWNER, **raw_at(0, 0, 0)})
+        path = self.write("t.jsonl", line + "\n" + line[:30])
+        with self.assertRaisesRegex(ValueError, "t.jsonl:2: the last line has no newline"):
+            mood.read_turns(path)
+
+    def test_a_turn_twice_or_an_unmatched_correction_stops_the_baseline(self):
         line = json.dumps({"at": "a", "speaker": spk.OWNER, **raw_at(0, 0, 0)}) + "\n"
         one, two = self.write("1.jsonl", line), self.write("2.jsonl", line)
-        with self.assertRaisesRegex(ValueError, "another turn log"):
+        with self.assertRaisesRegex(ValueError, "in .*1.jsonl and again in .*2.jsonl"):
             calibrate_mood.frank_turns([one, two], [])
+        both = self.write("3.jsonl", line + line)
+        with self.assertRaisesRegex(ValueError, "in .*3.jsonl and again in .*3.jsonl"):
+            calibrate_mood.frank_turns([both], [])
         with self.assertRaisesRegex(ValueError, "match no turn"):
             calibrate_mood.frank_turns([one], [correction("b")])
 
@@ -269,6 +321,19 @@ class TestWithMood(unittest.TestCase):
 
 
 class TestCalibrate(unittest.TestCase):
+    def test_seed_scores_only_clips_before_the_cutoff_and_marks_unscored(self):
+        clips = {"a.wav": {"at": "2026-12-02T10:00:00-08:00", "call": "c", "label": spk.OWNER},
+                 "b.wav": {"at": "2026-12-02T21:00:00-08:00", "call": "c", "label": spk.OWNER, "mood": "calm"}}
+        span = np.zeros(3 * mood.RATE, np.float32)
+        with mock.patch.object(calibrate_mood.glob, "glob", return_value=sorted(clips)), \
+                mock.patch.object(calibrate_mood.spk, "read_clip", side_effect=lambda w: (None, None, clips[w])), \
+                mock.patch.object(calibrate_mood.mood, "speech_span", return_value=(span, 3.0)):
+            turns, later = calibrate_mood.seed_turns(
+                "d", lambda s: raw_at(0, 0, 0), datetime.datetime.fromisoformat("2026-12-02T20:00:00-08:00"))
+        self.assertEqual(later, 1)
+        (turn,) = turns
+        self.assertEqual((turn["at"], turn["mood"]), ("2026-12-02T10:00:00-08:00", calibrate_mood.SEED_UNSCORED))
+
     def test_shares_cover_every_label(self):
         rng = np.random.default_rng(0)
         turns = [raw_at(*rng.normal(0, 1, 3)) for _ in range(40)]

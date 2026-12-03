@@ -68,6 +68,11 @@ CORRECTION_MARGIN = 0.05
 # The threshold that bounds each label, and the way it moves to shrink the label (+1 up, -1 down).
 EDGES = {"excited": ("a_hi", 1), "angry": ("a_hi", 1), "frustrated": ("a_hi", 1), "amused": ("v_hi", 1),
          "tired": ("a_tired", -1), "calm": ("a_lo", -1), "sad": ("v_lo", -1)}
+# The high-arousal labels. Angry and excited border frustrated on valence: a correction that rules
+# one out but allows frustrated moves that valence edge (VALENCE_EDGES), not a_hi, so the turn
+# stays high-arousal and no other turn leaves the high-arousal labels.
+AROUSED = ("excited", "angry", "frustrated")
+VALENCE_EDGES = {"excited": ("v_hi", 1), "angry": ("v_lo", -1)}
 
 BASELINE_VERSION = 2
 BASELINE_MIN_TURNS = 20            # fewer of his turns than this: no baseline is written
@@ -266,7 +271,8 @@ def recalibrate(turns: Sequence[dict[str, float]], corrected: Sequence[tuple[dic
     correction), and the threshold moves the corrections forced. The median and spread are each
     dimension's over `turns`; the thresholds start at the TAIL / TIRED_TAIL quantiles of the
     z-scores. Then, while a corrected turn reads as a label he did not allow, that label's EDGES
-    threshold moves CORRECTION_MARGIN past the turn's z. A move only shrinks a label, so this ends."""
+    threshold moves CORRECTION_MARGIN past the turn's z (VALENCE_EDGES for angry or excited when he
+    allows frustrated). Each threshold moves one way only, to one of finitely many values, so this ends."""
     if len(turns) < BASELINE_MIN_TURNS:
         raise ValueError(f"{len(turns)} turns; a baseline needs at least {BASELINE_MIN_TURNS}")
     median, spread = {}, {}
@@ -282,6 +288,15 @@ def recalibrate(turns: Sequence[dict[str, float]], corrected: Sequence[tuple[dic
          "a_tired": float(np.quantile(za, TIRED_TAIL)), "v_hi": float(np.quantile(zv, 1 - TAIL)),
          "v_lo": float(np.quantile(zv, TAIL))}
     t["a_tired"] = min(t["a_tired"], t["a_lo"])
+    try:
+        check_thresholds(t, "starting quantiles")
+    except ValueError as e:
+        raise ValueError(f"{len(turns)} turns give starting quantiles out of order (too many tied "
+                         f"scores?): {e}") from None
+    for _raw_c, c in corrected:
+        if NEUTRAL not in c.allowed or not c.allowed <= set(LABELS):
+            raise ValueError(f"correction {c.at}: allowed {sorted(c.allowed)} must be labels of {LABELS} "
+                             f"and hold {NEUTRAL!r}")
     moves = []
     while True:
         wrong = None
@@ -290,12 +305,16 @@ def recalibrate(turns: Sequence[dict[str, float]], corrected: Sequence[tuple[dic
             zv_c = (raw["valence"] - median["valence"]) / spread["valence"]
             label = label_of(za_c, zv_c, t)
             if label not in c.allowed:
-                wrong = (c, label, za_c if EDGES[label][0].startswith("a") else zv_c)
+                wrong = (c, label, za_c, zv_c)
                 break
         if wrong is None:
             break
-        c, label, z = wrong
-        edge, sign = EDGES[label]
+        c, label, za_c, zv_c = wrong
+        if label in VALENCE_EDGES and "frustrated" in c.allowed:
+            edge, sign = VALENCE_EDGES[label]
+        else:
+            edge, sign = EDGES[label]
+        z = za_c if edge.startswith("a") else zv_c
         t[edge] = z + sign * CORRECTION_MARGIN
         if edge == "a_lo":
             t["a_tired"] = min(t["a_tired"], t["a_lo"])
@@ -344,8 +363,11 @@ def read_turns(path: str) -> list[dict]:
         for n, text in enumerate(f, 1):
             if not text.strip():
                 continue
-            entry = json.loads(text)
             where = f"{path}:{n}"
+            if not text.endswith("\n"):
+                raise ValueError(f"{where}: the last line has no newline, a write torn by a stop "
+                                 f"mid-append; trim it from the file by hand: {text[:120]!r}")
+            entry = json.loads(text)
             if not isinstance(entry, dict) or not isinstance(entry.get("at"), str) or not isinstance(entry.get("speaker"), str):
                 raise ValueError(f"{where}: a turn needs at and speaker: {text[:120]!r}")
             out.append({**entry, **_raw(entry, where)})

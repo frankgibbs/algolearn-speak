@@ -65,7 +65,9 @@ failure drops the line and logs a warning. Mood is learnt from his real
 replies, never an acted session (owner decision 2026-12-02, design 13.6):
 every scored reply's raw scores go to `SPEAK_MOOD_TURNS_FILE`, and
 `scripts/calibrate_mood.py baseline` re-derives the baseline and thresholds
-weekly from those turns plus his corrections in `data/mood/corrections.json`. The daemon's status op reply (not the `status` tool)
+weekly from those turns plus his corrections in `data/mood/corrections.json`. A baseline version change
+installs the new file before the image is rebuilt (the daemon refuses the old
+version at start). The daemon's status op reply (not the `status` tool)
 carries the enrolment (`voiceprint`).
 
 Every `speak`/`listen`/`converse` result, and an answered `call`, ends with

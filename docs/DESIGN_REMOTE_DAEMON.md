@@ -1834,12 +1834,22 @@ This is a decision, not a measured property of the system.
   - While a corrected turn reads as a label he ruled out, that label's edge
     moves 0.05 past it: `a_hi` up for excited, angry and frustrated; `v_hi`
     up for amused; `a_tired` down for tired; `a_lo` down for calm; `v_lo`
-    down for sad. A move only shrinks a label, so the loop ends.
+    down for sad. Angry and excited border frustrated on valence, so when he
+    rules one of them out but allows frustrated, the valence edge moves
+    instead (`v_lo` down for angry, `v_hi` up for excited); the turn stays
+    high-arousal and no other turn leaves the high-arousal labels. Each
+    threshold moves one way only, so the loop ends.
+  - The seed step (`calibrate_mood.py seed`) takes a required `--before`
+    time and scores only clips from before it, so a reply the turn log also
+    holds is not counted twice. Seed lines whose clip showed no mood (release
+    1 sidecars) carry the mood `unscored (release 1 sidecar)`.
 - Cadence: the PM runs it weekly, on Monday at the 06:00 prep, and also after
   each new correction from Frank. Installing follows the voiceprint
   precedent: `docker cp` the new file over `SPEAK_MOOD_BASELINE_FILE` while
   no call is connected, then restart the daemon, which reads the file at
-  start.
+  start. When the baseline version changes (release 1's version 1 to this
+  version 2), the new file goes into the volume before the image is
+  rebuilt: the new daemon refuses the old version and would not start.
 
 **Verified facts (2026-12-02 defects, from the Loki log of `speak-telegram`
 and the kept clips).**
