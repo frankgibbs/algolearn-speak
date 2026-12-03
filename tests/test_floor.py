@@ -910,7 +910,10 @@ class TestSignOffHangUpOverTheWire(WireCase):
         self.assertEqual(a["result"], "spoke for 0.5s" + self.ENDED + proto.AUDIO_NOTE)
         self.assertIsInstance(b["error"], RuntimeError)
         self.assertIn("needs a connected Telegram call", str(b["error"]))
-        self.assertEqual(self.order, ["A", "B"])
+        # B's no-call error is itself the proof that its op ran after the hang-up. The order in
+        # which the two client threads return is not the daemon's contract: A's reply and B's
+        # error are written to separate sockets once the lock is released, so it varies under load.
+        self.assertEqual(sorted(self.order), ["A", "B"])
 
     def test_a_sign_off_with_a_session_queued_leaves_the_call_to_it(self):
         self.answered_by_a()
