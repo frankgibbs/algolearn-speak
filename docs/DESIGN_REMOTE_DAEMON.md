@@ -1112,8 +1112,8 @@ his later replies on it, short ones and ones that would have been "mixed"
 included, need no re-verifying. A clearly different voice in between still
 shows as "not Frank". (Changed twice the same afternoon: at about 14:05 PT
 later replies stopped being scored, and at about 14:45 PT they are scored
-again, grey-zone and short ones reading Frank: see the two amendments below,
-the second of which is current.)
+again, grey-zone and short ones reading Frank: see the three amendments below,
+the second of which is current; the third fixes how its seconds are measured.)
 He also asked that the enrolment capture stop as soon as
 it has enough speech (his enrolment ran 98 s with no chime against a
 documented 75 s).
@@ -1215,6 +1215,39 @@ then 0.8 s and 1.9 s of speech), and the one with Frank's own sentence at
 Sessions are told (`speak_server.py` speaker note) that a later reply on an
 authenticated call reads Frank unless it is clearly a different voice; a model
 error still reads "unverified" there, as everywhere (no fallback to Frank).
+
+**Third amendment (fix, 2026-12-02, about 18:30 PT; no new decision).** The
+second amendment's rules are about seconds of speech, but listen measured them
+on Whisper's segment spans, and those are padded. Verified on the reply clips
+of call `22f1918f:3` (16:05 to 16:15 PT): "Yeah, now it's fine.", "Yes." and
+"No." each came back as one segment from 0.0 to 2.0 s, with 0.64, 0.52 and
+0.22 s voiced. 2.0 s is not under the 2 s too-short rule, so each was scored
+as a 2 s chunk: 0.798, 0.717 and 0.704, under REJECT, so "not Frank". The last
+sentence of the 16:05 reply was a 2.0 s span holding 0.94 s of words; it was
+scored alone at 0.703 and read "not Frank" inside a "mixed" reply.
+- Fix: listen's transcription (`Engines.transcribe_timed`) runs faster-whisper
+  with `word_timestamps=True`, and each segment's span runs from its first
+  word's start to its last word's end (`word_span`). A segment with no timed
+  word gets no time. The rules and thresholds are unchanged.
+- The hold check and the HTTP transcription (`Engines.transcribe`) keep the
+  untimed call: they use only the text.
+- With word spans those three replies are under 2 s and read Frank on the
+  authenticated call, and the 0.94 s sentence is not checked alone, so the
+  16:05 reply reads Frank. Replayed in `tests/test_hold.py`
+  (`test_the_call_of_2026_12_02_1605_replayed`), with the word times measured
+  by large-v3-turbo on the same clips and the scores re-measured by WavLM
+  against the live print.
+- Another voice talking for 2 s or more on an authenticated call still reads
+  "not Frank".
+
+Floor evidence (measured 2026-12-02 on 109 reply clips from that day, 151
+checks, re-scored against the live print on the spans listed in the clips):
+every chunk of 3 s or more scored at least 0.858 (119 checks), so none was
+under REJECT. The three checks under 0.80 were sentences checked alone on
+padded spans of 2.0 to 2.94 s: 0.703 (0.94 s of words), 0.778 and 0.785.
+Strangers at 3 s (12.4): median 0.665, and 74% under 0.80. The 0.80 floor
+stays: Frank's own speech fell under it only on spans that overstated his
+seconds of speech.
 
 ### 12.8 Reply audio for recalibration (DECISION (Frank, 2026-12-02))
 

@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 import wave
 import zoneinfo
@@ -75,6 +76,43 @@ class TestThresholds(unittest.TestCase):
         self.assertEqual([s for s, _ in spk.ACCEPT], sorted(highest))
         for seconds, top in highest.items():
             self.assertGreater(spk.accept_for(seconds), top)
+
+
+class TestWordTimedSpans(unittest.TestCase):
+    """Design 12.7, third amendment: listen's segment spans run from the first word's start to
+    the last word's end. Whisper's own segment span is padded (a 0.5 s "Yes." came back as
+    0.0 to 2.0 s), and the label rules are about seconds of speech."""
+
+    @staticmethod
+    def segment(start, end, text, words):
+        return types.SimpleNamespace(start=start, end=end, text=text,
+                                     words=[types.SimpleNamespace(start=a, end=b, word=w) for a, b, w in words])
+
+    def test_a_segment_spans_its_words(self):
+        # The 16:14 "Yes." of call 22f1918f:3: Whisper's span 0.0 to 2.0 s, its word 0.0 to 0.46 s.
+        self.assertEqual(eng.word_span(self.segment(0.0, 2.0, " Yes.", [(0.0, 0.46, " Yes.")])), (0.0, 0.46, " Yes."))
+        self.assertEqual(eng.word_span(self.segment(0.0, 2.0, " Yeah, now it's fine.",
+                                                    [(0.0, 0.16, " Yeah,"), (0.26, 0.4, " now"),
+                                                     (0.4, 0.58, " it's"), (0.58, 0.74, " fine.")])),
+                         (0.0, 0.74, " Yeah, now it's fine."))
+
+    def test_a_segment_with_no_timed_word_has_no_time(self):
+        self.assertEqual(eng.word_span(self.segment(1.5, 3.5, " Hm.", [])), (1.5, 1.5, " Hm."))
+
+    def test_transcribe_timed_asks_whisper_for_word_times(self):
+        engines = eng.Engines("k", "w", "en")
+        calls = []
+
+        def transcribe(audio, **kwargs):
+            calls.append(kwargs)
+            return iter([self.segment(0.0, 2.0, " Yes.", [(0.0, 0.46, " Yes.")]),
+                         self.segment(2.0, 4.0, " No.", [(2.1, 2.3, " No.")])]), None
+        engines._whisper = types.SimpleNamespace(transcribe=transcribe)
+        self.assertEqual(engines.transcribe_timed(np.zeros(RATE, dtype=np.float32)),
+                         [(0.0, 0.46, " Yes."), (2.1, 2.3, " No.")])
+        self.assertTrue(calls[0]["word_timestamps"])
+        self.assertEqual(engines.transcribe(np.zeros(RATE, dtype=np.float32)), "Yes. No.")
+        self.assertNotIn("word_timestamps", calls[1])
 
 
 class TestChunks(unittest.TestCase):

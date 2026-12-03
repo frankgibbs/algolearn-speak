@@ -87,7 +87,8 @@ ENROL_MIN_WINDOWS = 6               # fewer windows than this left: refused
 
 @dataclasses.dataclass(frozen=True)
 class Segment:
-    """One Whisper segment: start and end in seconds from the start of the captured audio."""
+    """One Whisper segment: start and end in seconds from the start of the captured audio, from its
+    first word's start to its last word's end (speak_engines.word_span; design 12.7, third amendment)."""
 
     start: float
     end: float

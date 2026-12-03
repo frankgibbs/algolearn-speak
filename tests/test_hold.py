@@ -1061,6 +1061,58 @@ class TestCallAuthentication(HoldServiceCase):
                                          (spk.OWNER, True, False), (spk.MIXED, True, False), (spk.OWNER, True, False)])
         self.assertEqual(self.svc._authenticated_call, self.svc.key(self.link.info()["generation"]))
 
+    def replay_whisper(self, replies) -> list[str]:
+        """Each reply as Whisper gave it in its clip (segments: Whisper's own span, the text, its
+        first and last words' times) through engines.word_span and listen, with the scores in
+        the order they are taken; asserts every score was taken. Capture time is clip time plus
+        the 0.5 s pre-roll (tg.PRE_ROLL_SECONDS)."""
+        scores: list[float] = []
+        self.engines.embed = lambda audio: self.near(scores.pop(0))
+        texts = []
+        for whisper, taken in replies:
+            scores[:] = taken
+            segments = [spk.Segment(*eng.word_span(types.SimpleNamespace(
+                start=a + 0.5, end=b + 0.5, text=text,
+                words=[types.SimpleNamespace(start=x + 0.5, end=y + 0.5) for x, y in words]))) for a, b, text, words in whisper]
+            audio = np.zeros(int((whisper[-1][1] + 0.5) * d.STT_RATE), dtype=np.float32)
+            text = "".join(s.text for s in segments).strip()
+            with mock.patch.object(self.svc, "_capture", return_value=(audio, segments, text)):
+                texts.append(self.svc.listen(self.sess, 30, 2.0, 10)["text"])
+            self.assertEqual(scores, [], "a score was not taken")
+        return texts
+
+    def test_the_call_of_2026_12_02_1605_replayed(self):
+        # Call 22f1918f:3, 16:05 to 16:15 PT (reply clips), authenticated. Whisper's segment span
+        # is padded to 2.0 s for a short reply, so "Yeah, now it's fine.", "Yes." and "No." were
+        # scored as 2 s chunks (0.798, 0.717, 0.704, under REJECT) and read "not Frank", and the
+        # last sentence of the long reply (2.0 s padded, 0.94 s of words) was checked alone at
+        # 0.703. Design 12.7, third amendment: spans run word to word. Word times are from
+        # large-v3-turbo with word_timestamps on the same clips ("No." is the local run's 1.34
+        # to 1.46 s); the scores are WavLM on the same clips and spans against the live print.
+        texts = self.replay_whisper([
+            ([(0.0, 10.0, " Long enough.", [(0.0, 9.8)])], [0.99]),        # authenticates the call
+            ([(0.0, 3.5, " That's a good question.", [(0.0, 2.82)]),
+              (3.5, 9.5, " Which one loses more money and why if they both rise by the same percent?", [(3.14, 8.74)]),
+              (9.5, 15.5, " I have to believe that, I don't know, right?", [(9.24, 14.98)]),
+              (15.5, 18.5, " Because, you know, they already have a gap.", [(15.14, 18.96)]),
+              (18.5, 19.5, " So I don't know.", [(19.08, 19.56)]),
+              (19.5, 21.5, " I would expect the 10 year to rise more.", [(19.66, 21.38)]),
+              (21.5, 29.5, " And when it doesn't, I would say, like I would say that's unhealthy.", [(21.4, 29.6)]),
+              (29.5, 31.5, " I'm not sure if that's the word.", [(30.54, 31.48)])],
+             [0.955, 0.874, 0.944, 0.942, 0.947, 0.937, 0.966, 0.965]),
+            ([(0.0, 2.0, " Yeah, now it's fine.", [(0.0, 0.16), (0.58, 0.74)])], []),
+            ([(0.0, 2.0, " Yes.", [(0.0, 0.46)])], []),
+            ([(0.0, 2.0, " No.", [(1.34, 1.46)])], []),
+        ])
+        for t in texts[1:]:
+            self.assertTrue(t.startswith("[speaker: Frank]\n"), t)
+        self.assertEqual(self.labels()[1:], [(spk.OWNER, True, False)] * 4)
+        # The same "Yes." on Whisper's padded span is a 2 s chunk under REJECT: "not Frank".
+        self.assertEqual(self.replay([([(0.0, 1.5)], [0.717])])[0], "[speaker: not Frank]\ns0.")
+        # Another voice talking 2 s or more on the authenticated call is still flagged.
+        self.assertTrue(self.replay_whisper([([(0.0, 3.0, " Someone else.", [(0.1, 2.9)])], [0.70])])[0]
+                        .startswith("[speaker: not Frank]\n"))
+
     def test_a_clearly_other_voice_on_an_authenticated_call_reads_not_frank(self):
         self.assertTrue(self.hear(FAKE_VOICE).startswith("[speaker: Frank]"))
         self.assertTrue(self.hear(self.near(spk.REJECT - 0.01)).startswith("[speaker: not Frank]\n"))

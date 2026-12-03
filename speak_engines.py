@@ -120,6 +120,15 @@ class SpeakerEmbedder:
         return out
 
 
+def word_span(segment: Any) -> tuple[float, float, str]:
+    """One faster-whisper segment transcribed with word_timestamps -> (its first word's start,
+    its last word's end, its text); no words: (its start, its start, its text)."""
+    words = segment.words
+    if not words:
+        return float(segment.start), float(segment.start), segment.text
+    return float(words[0].start), float(words[-1].end), segment.text
+
+
 class Engines:
     """Loaded once, synchronously, at daemon start (before Telegram connects and before
     the port is bound), so a reachable daemon always has its models.
@@ -171,6 +180,7 @@ class Engines:
         # Warm both so the first speak/listen does not pay CUDA kernel selection.
         self.synthesize("Ready.", Voice(self.voice_pack(((default_voice, 1.0),)), default_speed))
         self.transcribe(np.zeros(STT_RATE, dtype=np.float32))
+        self.transcribe_timed(np.zeros(STT_RATE, dtype=np.float32))   # the word-timing path listen uses
         self._speaker = SpeakerEmbedder("cuda")
         self.embed(np.zeros(STT_RATE, dtype=np.float32))
         log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s, speaker=%s, on %s)",
@@ -268,14 +278,21 @@ class Engines:
         return np.concatenate(pieces)
 
     def transcribe(self, audio: np.ndarray) -> str:
-        """16 kHz mono float32 -> text. Used by the hold check and by the daemon's POST / (port 9000)."""
-        return "".join(text for _start, _end, text in self.transcribe_timed(audio)).strip()
+        """16 kHz mono float32 -> text. Used by the hold check and by the daemon's POST / (port 9000).
+        No word timing: nothing here needs the times, and the hold check is latency-bound."""
+        segments, _info = self._whisper.transcribe(audio, language=self.language, beam_size=1, vad_filter=False)
+        return "".join(s.text for s in segments).strip()
 
     def transcribe_timed(self, audio: np.ndarray) -> list[tuple[float, float, str]]:
         """16 kHz mono float32 -> Whisper's segments as (start, end, text), seconds from the
-        start of `audio`. listen labels the speaker per segment group (speak_speakers)."""
-        segments, _info = self._whisper.transcribe(audio, language=self.language, beam_size=1, vad_filter=False)
-        return [(float(s.start), float(s.end), s.text) for s in segments]
+        start of `audio`, each span from its first word's start to its last word's end
+        (word_timestamps). listen labels the speaker per segment group (speak_speakers), and the
+        label's rules are about seconds of speech (docs/DESIGN_REMOTE_DAEMON.md 12.7, third
+        amendment): a segment's own span is padded, a 0.3 s "Yes." came back as 0.0 to 2.0 s.
+        A segment with no timed word is given no time (start == end), so it is not scored."""
+        segments, _info = self._whisper.transcribe(audio, language=self.language, beam_size=1, vad_filter=False,
+                                                   word_timestamps=True)
+        return [word_span(s) for s in segments]
 
     def embed(self, audio: np.ndarray) -> np.ndarray:
         """16 kHz mono float32 -> the unit-norm speaker embedding (SpeakerEmbedder)."""
