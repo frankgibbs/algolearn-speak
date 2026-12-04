@@ -436,7 +436,7 @@ def _enrol_voice_result(reply: dict) -> str:
     if cut is not None:
         return _lead(reply) + cut
     v = reply["voiceprint"]
-    return (f"{_lead(reply)}{_held_prefix(reply)}enrolled: {v['speech_seconds']:g}s of speech in {v['windows']} "
+    return (f"{_lead(reply)}{_held_prefix(reply)}enrolled print {v['name']}: {v['speech_seconds']:g}s of speech in {v['windows']} "
             f"windows, self-consistency {v['self_scores']}, at {v['enrolled_at']}\n"
             f"heard (unlabelled): {reply['text']}{AUDIO_NOTE}")
 
@@ -813,13 +813,15 @@ async def converse(text: str, max_seconds: float = proto.LISTEN_MAX_SECONDS,
 
     Use it ONLY when Frank asks to enrol now, never on your own and never by suggesting it:
     the daemon learns his voice passively from his replies on normal calls (owner decision
-    2026-12-02), and this replaces whatever it has learned. `text` tells him what to do,
+    2026-12-02). It replaces EVERY stored print (for example "healthy" and "cold", design
+    12.11) with one print named "enrol_voice", and the ACCEPT table must then be
+    recalibrated for the new set (scripts/calibrate_accept.py). `text` tells him what to do,
     for example: "After the beep, please talk about anything for about forty seconds, on
     your own, with nobody else speaking. I'll chime when I have it." The capture stops
     45 s after he starts talking (the chime), or after 4 s of silence; it needs at least
     20 s of speech.
 
-    Returns "enrolled: <speech>s of speech in <n> windows, self-consistency {...}, at
+    Returns "enrolled print <name>: <speech>s of speech in <n> windows, self-consistency {...}, at
     <time>" and the words heard (unlabelled). Raises ValueError, storing nothing, when he
     spoke too little or the audio was not one consistent voice (someone else spoke, a bad
     line): tell him why and offer to try again. TimeoutError: he did not start talking;

@@ -12,14 +12,16 @@ transcript of a listen, a converse and an answered call starts with one label li
   [speaker: unverified (<why>)]         the check could not run (no voiceprint enrolled, too
                                         little speech, the model failed): never the owner by default
 
-How: the voiceprint is the mean of the owner's speech windows that agree with each other,
+How: a voiceprint is the mean of the owner's speech windows that agree with each other,
 learned passively from his replies on normal calls (learn, bootstrap: owner decision 2026-12-02,
-section 12.6), or from one enrol_voice capture of at least ENROL_MIN_SPEECH_SECONDS of his
-speech, kept in SPEAK_VOICEPRINT_FILE on the speak_state volume. A reply is split into chunks along Whisper's segments (segments join
-until a chunk holds MIN_CHUNK_SECONDS),
-each chunk is embedded (Engines.embed, WavLM x-vector) and scored by cosine similarity against
-the voiceprint: at or above accept_for(the chunk's length) is the owner, and each segment of a
-chunk that passed is checked alone (see label_transcript).
+section 12.6), from one enrol_voice capture of at least ENROL_MIN_SPEECH_SECONDS of his
+speech, or from saved reply clips (scripts/enrol_from_clips.py). SPEAK_VOICEPRINT_FILE on the
+speak_state volume keeps a set of them, the "prints" (DECISION (Frank, 2026-12-03), section 12.11:
+his healthy voice and his voice with a cold). A reply is split into chunks along Whisper's
+segments (segments join until a chunk holds MIN_CHUNK_SECONDS), each chunk is embedded
+(Engines.embed, WavLM x-vector) and scored by cosine similarity against every print, keeping the
+best: at or above accept_for(the chunk's length) is the owner, and each segment of a chunk that
+passed is checked alone (see label_transcript).
 
 Stdlib and numpy only; the embedding is passed in, so this module is tested without a model.
 """
@@ -30,6 +32,7 @@ import dataclasses
 import datetime
 import json
 import logging
+import math
 import os
 import threading
 import wave
@@ -53,15 +56,16 @@ ENROL_EVENT = "voiceprint_enrolled"
 # calibration. ACCEPT is (seconds, cosine score), linear between the points, the first value
 # below the first point and the last beyond the last.
 #
-# ACCEPT: the score a chunk needs to be the owner's. DECISION (Frank, 2026-12-02; 12.9): each
-# point is the next thousandth above the highest stranger chunk of that length against the
-# installed voiceprint (the B58 reply-clip enrolment, source reply_clips), so that no LibriSpeech
-# stranger chunk passes (scripts/calibrate_accept.py: 40 speakers, 240 s each through Opus,
-# non-overlapping chunks). Tied to that voiceprint: a new enrolment needs a new calibration.
-# Not monotonic: the measured maxima are not. (The first table, 2026-12-02 12.4, was the impostor
-# p99 per length against each speaker's own print: (2, 0.925), (3, 0.934), (5, 0.937).)
-ACCEPT = ((2.0, 0.955), (3.0, 0.957), (4.0, 0.961), (5.0, 0.954), (6.0, 0.943), (8.0, 0.945), (10.0, 0.943),
-          (15.0, 0.933))
+# ACCEPT: the score a chunk needs to be the owner's. DECISION (Frank, 2026-12-03; 12.11): the
+# thresholds are set so that no stranger recording of the test set clears ANY print of the set.
+# Each point is the highest LibriSpeech stranger chunk of that length against any installed print
+# (healthy, cold), plus GPU_MARGIN 0.005 (CUDA against CPU, 12.10), rounded up to the thousandth
+# (scripts/calibrate_accept.py: 40 speakers, 240 s each through Opus, non-overlapping chunks;
+# 0 of 12,720 stranger chunks pass). Tied to that set: a changed set needs a new calibration.
+# Not monotonic: the measured maxima are not. (Earlier tables: 12.4, the impostor p99 per length;
+# 12.9, (2, 0.955) to (15, 0.933) against the one B58 print.)
+ACCEPT = ((2.0, 0.970), (3.0, 0.960), (4.0, 0.965), (5.0, 0.956), (6.0, 0.944), (8.0, 0.947), (10.0, 0.945),
+          (15.0, 0.946))
 # REJECT: under this a chunk or sentence is clearly another voice ("not Frank"); between REJECT
 # and ACCEPT it is not shown to be his (UNSURE before the call is authenticated). Design 12.7:
 # Frank's own replies on Telegram scored down to 0.860 (2 s, a cold, early morning) while the 3 s
@@ -163,7 +167,8 @@ def cosine(a: np.ndarray, b: np.ndarray) -> float:
 class Labelled:
     """A labelled transcript: `text` is what the tool returns (the label line, then the words);
     `label` is the header's label; `checks` every score taken, each {"kind": "chunk" or
-    "segment", "seconds", "score", "threshold", "passed"} (empty when unverified before scoring)."""
+    "segment", "seconds", "score" (the best over the prints), "print" (the print that gave it),
+    "threshold", "reject", "passed"} (empty when unverified before scoring)."""
 
     text: str
     label: str
@@ -175,11 +180,14 @@ class _NonFinite(Exception):
 
 
 def label_transcript(audio: np.ndarray, segments: Sequence[Segment], words: str,
-                     embed: Callable[[np.ndarray], np.ndarray], voiceprint: np.ndarray | None,
+                     embed: Callable[[np.ndarray], np.ndarray], voiceprints: dict[str, np.ndarray] | None,
                      why_no_voiceprint: str | None, authenticated: bool = False) -> Labelled:
-    """The transcript `words` with its speaker label. `voiceprint` None: unverified with
-    `why_no_voiceprint`. Every reply is scored, on an `authenticated` call too (DECISION (Frank,
-    2026-12-02, about 14:45 PT), design 12.7: he wants to know if someone else talks on the call).
+    """The transcript `words` with its speaker label. `voiceprints` ({name: embedding}, the
+    store's prints) None: unverified with `why_no_voiceprint`. Each check scores the audio
+    against every print and keeps the best score, recording that print's name (DECISION (Frank,
+    2026-12-03), design 12.11: a chunk is his if any print matches). Every reply is scored, on an
+    `authenticated` call too (DECISION (Frank, 2026-12-02, about 14:45 PT), design 12.7: he wants
+    to know if someone else talks on the call).
     Each chunk: under REJECT every segment of it is "not Frank"; at ACCEPT for its length it is
     the owner's; between the two it is the owner's on an `authenticated` call, else UNSURE. In a
     chunk of several segments that is not "not Frank", each segment of at least
@@ -196,14 +204,18 @@ def label_transcript(audio: np.ndarray, segments: Sequence[Segment], words: str,
         return Labelled(f"{header(label)}\n{words}", label, tuple(checks))
 
     def score(kind: str, spans, seconds: float, threshold: float) -> float:
-        value = cosine(embed(chunk_audio(audio, spans)), voiceprint)
-        if not np.isfinite(value):
-            raise _NonFinite(f"non-finite score {value}")
-        checks.append({"kind": kind, "seconds": round(seconds, 2), "score": round(value, 3),
+        vector = embed(chunk_audio(audio, spans))
+        scores = {name: cosine(vector, v) for name, v in voiceprints.items()}
+        for name, value in scores.items():
+            if not np.isfinite(value):
+                raise _NonFinite(f"non-finite score {value} against print {name!r}")
+        best = max(scores, key=scores.get)
+        value = scores[best]
+        checks.append({"kind": kind, "seconds": round(seconds, 2), "score": round(value, 3), "print": best,
                        "threshold": round(threshold, 3), "reject": REJECT, "passed": value >= threshold})
         return value
 
-    if voiceprint is None:
+    if not voiceprints:
         return plain(unverified(why_no_voiceprint or "no voiceprint"))
     chunks = chunks_of(segments, len(audio) / RATE)
     speech = sum(c.seconds for c in chunks)
@@ -332,8 +344,8 @@ def enrol(audio: np.ndarray, segments: Sequence[Segment], embed: Callable[[np.nd
 # his replies on normal calls, never from a forced monologue. Every reply's speech is cut into
 # full ENROL_WINDOW_SECONDS windows, embedded and pooled with the call it came from. The pool
 # becomes the voiceprint (bootstrap) only when the dominant voice is consistent across calls.
-# After that, windows of replies verified as Frank by their own scores (every check at ACCEPT)
-# refine it, each checked against the fixed anchor.
+# After that nothing changes a print (DECISION (Frank, 2026-12-03), design 12.11: ACCEPT is
+# calibrated on the exact prints installed; refinement had moved the stranger max, 12.10).
 
 PASSIVE_MIN_WINDOWS = 20            # 60 s of his speech in the voiceprint (12.6: 1.5x the 40 s calibrated)
 PASSIVE_MIN_CALLS = 2               # from at least this many calls...
@@ -345,8 +357,7 @@ PASSIVE_MEDIAN_SAMPLE = 32          # ...taken over this many kept windows, even
                                     # calibrated at (a leave-one-out score rises with the pool, so the gate would
                                     # loosen as a refused pool grows to POOL_MAX_WINDOWS)
 PASSIVE_CLUSTER_PASSES = 10         # the leave-one-out rule iterated until the kept set stops changing
-POOL_MAX_WINDOWS = 200              # pool before enrolment, refinement windows after: newest kept (10 min)
-REFINE_MIN_SCORE = 3.0              # seconds: a refinement window needs accept_for(this) against the anchor
+POOL_MAX_WINDOWS = 200              # the pool before enrolment: newest kept (10 min)
 LEARN_EVENT = "voiceprint_learned"
 LEARN_FAILED_EVENT = "voiceprint_learn_failed"
 
@@ -454,12 +465,25 @@ def valid_embedding(values) -> bool:
     return bool(np.all(np.isfinite(v)) and np.linalg.norm(v) > 0)
 
 
-VOICEPRINT_FILE_VERSION = 2
-VOICEPRINT_FIELDS = ("version", "model", "revision", "enrolled", "windows")
-ENROLLED_FIELDS = ("embedding", "anchor", "anchor_windows", "source", "enrolled_at", "speech_seconds", "windows",
-                   "calls", "self_scores", "refined_windows", "refined_at")
+VOICEPRINT_FILE_VERSION = 3
+VOICEPRINT_FIELDS = ("version", "model", "revision", "prints", "windows")
+PRINT_FIELDS = ("name", "embedding", "source", "enrolled_at", "speech_seconds", "windows", "calls", "self_scores")
 WINDOW_FIELDS = ("call", "at", "embedding")
-_HIDDEN = ("embedding", "anchor")   # never in info(): the status op shows the rest
+# A version 1 or 2 file holds one voiceprint, read as one print of this name (DECISION (Frank,
+# 2026-12-03), design 12.11: the version 2 file installed then was his healthy voiceprint).
+CONVERTED_PRINT_NAME = "healthy"
+
+
+def _count(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 1
+
+
+def _valid_print(p) -> bool:
+    return (isinstance(p, dict) and set(p) == set(PRINT_FIELDS) and isinstance(p["name"], str) and p["name"] != ""
+            and valid_embedding(p["embedding"]) and p["source"] in SOURCES and isinstance(p["enrolled_at"], str)
+            and isinstance(p["speech_seconds"], (int, float)) and not isinstance(p["speech_seconds"], bool)
+            and math.isfinite(p["speech_seconds"]) and p["speech_seconds"] > 0
+            and _count(p["windows"]) and _count(p["calls"]) and isinstance(p["self_scores"], dict))
 
 
 def _valid_file(data) -> bool:
@@ -467,21 +491,22 @@ def _valid_file(data) -> bool:
         return False
     if not isinstance(data["model"], str) or not isinstance(data["revision"], str):
         return False
-    e = data["enrolled"]
-    if e is not None:
-        if (not isinstance(e, dict) or set(e) != set(ENROLLED_FIELDS) or not valid_embedding(e["embedding"])
-                or not valid_embedding(e["anchor"]) or e["source"] not in SOURCES
-                or not isinstance(e["anchor_windows"], int) or isinstance(e["anchor_windows"], bool)
-                or e["anchor_windows"] < 1):
-            return False
+    prints = data["prints"]
+    if not isinstance(prints, list) or not all(_valid_print(p) for p in prints):
+        return False
+    if len({p["name"] for p in prints}) != len(prints):
+        return False
     windows = data["windows"]
-    if not isinstance(windows, list) or len(windows) > POOL_MAX_WINDOWS:
+    if not isinstance(windows, list) or len(windows) > POOL_MAX_WINDOWS or (prints and windows):
         return False
     return all(isinstance(w, dict) and set(w) == set(WINDOW_FIELDS) and isinstance(w["call"], str)
                and valid_embedding(w["embedding"]) for w in windows)
 
 
 V1_FIELDS = ("version", "model", "revision", "embedding", "enrolled_at", "speech_seconds", "windows", "self_scores")
+V2_FIELDS = ("version", "model", "revision", "enrolled", "windows")
+V2_ENROLLED_FIELDS = ("embedding", "anchor", "anchor_windows", "source", "enrolled_at", "speech_seconds", "windows",
+                      "calls", "self_scores", "refined_windows", "refined_at")
 
 
 def _valid_v1(data) -> bool:
@@ -491,14 +516,62 @@ def _valid_v1(data) -> bool:
             and not isinstance(data["windows"], bool) and data["windows"] >= 1)
 
 
+def _valid_v2(data) -> bool:
+    """A version 2 file (one voiceprint, refined from calls; 12.6 to 12.10)."""
+    if not isinstance(data, dict) or set(data) != set(V2_FIELDS) or data["version"] != 2:
+        return False
+    if not isinstance(data["model"], str) or not isinstance(data["revision"], str):
+        return False
+    e = data["enrolled"]
+    if e is not None and (not isinstance(e, dict) or set(e) != set(V2_ENROLLED_FIELDS)
+                          or not valid_embedding(e["embedding"]) or e["source"] not in SOURCES):
+        return False
+    windows = data["windows"]
+    return (isinstance(windows, list) and len(windows) <= POOL_MAX_WINDOWS
+            and all(isinstance(w, dict) and set(w) == set(WINDOW_FIELDS) and isinstance(w["call"], str)
+                    and valid_embedding(w["embedding"]) for w in windows))
+
+
 def _from_v1(data: dict) -> dict:
-    """Version 1 as version 2: its voiceprint is an enrol_voice one, its own anchor, unrefined."""
+    """Version 1 as version 3: its voiceprint is one enrol_voice print."""
     return {"version": VOICEPRINT_FILE_VERSION, "model": data["model"], "revision": data["revision"],
-            "enrolled": {"embedding": data["embedding"], "anchor": data["embedding"], "anchor_windows": data["windows"],
-                         "source": SOURCE_ACTIVE, "enrolled_at": data["enrolled_at"],
-                         "speech_seconds": data["speech_seconds"], "windows": data["windows"], "calls": 1,
-                         "self_scores": data["self_scores"], "refined_windows": 0, "refined_at": None},
+            "prints": [{"name": CONVERTED_PRINT_NAME, "embedding": data["embedding"], "source": SOURCE_ACTIVE,
+                        "enrolled_at": data["enrolled_at"], "speech_seconds": data["speech_seconds"],
+                        "windows": data["windows"], "calls": 1, "self_scores": data["self_scores"]}],
             "windows": []}
+
+
+def _from_v2(data: dict) -> dict:
+    """Version 2 as version 3. Enrolled: one print, its embedding the voiceprint in use (the
+    anchor with its refinement windows already in it); the refinement windows themselves are
+    not kept, as nothing refines a print any more (12.11). Not enrolled: the pool, unchanged."""
+    e = data["enrolled"]
+    if e is None:
+        return {"version": VOICEPRINT_FILE_VERSION, "model": data["model"], "revision": data["revision"],
+                "prints": [], "windows": data["windows"]}
+    return {"version": VOICEPRINT_FILE_VERSION, "model": data["model"], "revision": data["revision"],
+            "prints": [{"name": CONVERTED_PRINT_NAME, "embedding": e["embedding"], "source": e["source"],
+                        "enrolled_at": e["enrolled_at"], "speech_seconds": e["speech_seconds"],
+                        "windows": e["windows"], "calls": e["calls"], "self_scores": e["self_scores"]}],
+            "windows": []}
+
+
+def read_voiceprint(data) -> tuple[dict, int | None]:
+    """A voiceprint file's parsed JSON as version 3, and the version it was converted from (1 or
+    2; None when it is version 3). The one reader of the format: VoiceprintStore.open and the
+    calibration scripts. Raises ValueError on a body the store refuses; the model and revision
+    are the caller's to check."""
+    converted = None
+    for version, valid, convert in ((1, _valid_v1, _from_v1), (2, _valid_v2, _from_v2)):
+        if valid(data):
+            data, converted = convert(data), version
+            break
+    if not _valid_file(data):
+        raise ValueError(f"not version {VOICEPRINT_FILE_VERSION} with fields {VOICEPRINT_FIELDS}, prints each "
+                         f"{PRINT_FIELDS} with a unique name, and at most {POOL_MAX_WINDOWS} pool windows "
+                         f"{WINDOW_FIELDS} (none once there are prints), every embedding a finite, non-zero "
+                         f"{EMBEDDING_DIM}-d vector (nor version 1 or 2)")
+    return data, converted
 
 
 def _unit(values) -> np.ndarray:
@@ -506,18 +579,25 @@ def _unit(values) -> np.ndarray:
     return v / np.linalg.norm(v)
 
 
+def _shown(p: dict) -> dict:
+    """A print's fields but its embedding (info, save, add_print: the status op shows the rest)."""
+    return {k: p[k] for k in PRINT_FIELDS if k != "embedding"}
+
+
 class VoiceprintStore:
-    """The owner's voiceprint, SPEAK_VOICEPRINT_FILE on the speak_state volume, version 2:
-    {"version", "model", "revision", "enrolled": null or {"embedding" (the voiceprint in use),
-    "anchor" (the voiceprint as enrolled; refinement is checked against it), "anchor_windows",
-    "source" (enrol_voice or passive), "enrolled_at", "speech_seconds", "windows", "calls",
-    "self_scores", "refined_windows", "refined_at"}, "windows": [{"call", "at", "embedding"}]}.
-    "windows" is the passive pool before enrolment and the refinement windows after; at most
-    POOL_MAX_WINDOWS, the newest. Written with the missed-call store's atomic write. A missing
-    file means not enrolled and an empty pool; an unreadable or malformed one stops the daemon,
-    as the other state files do. A file made with another model or revision is not used: the
-    daemon starts again from an empty pool (its embeddings mean nothing to this model) and the
-    file is replaced at the next write."""
+    """The owner's voiceprints, SPEAK_VOICEPRINT_FILE on the speak_state volume, version 3:
+    {"version", "model", "revision", "prints": [{"name", "embedding", "source" (enrol_voice,
+    passive or reply_clips), "enrolled_at", "speech_seconds", "windows", "calls", "self_scores"}],
+    "windows": [{"call", "at", "embedding"}]}. A chunk is scored against every print and takes
+    the best score (label_transcript; DECISION (Frank, 2026-12-03), design 12.11). "prints"
+    empty: not enrolled, and "windows" is the passive pool (at most POOL_MAX_WINDOWS, the
+    newest); with prints, "windows" is empty. A print never changes once made (12.11: ACCEPT is
+    calibrated on the exact prints installed). Version 1 and 2 files are read as one print named
+    CONVERTED_PRINT_NAME and written as version 3 at the next change. Written with the
+    missed-call store's atomic write. A missing file means not enrolled and an empty pool; an
+    unreadable or malformed one stops the daemon, as the other state files do. A file made with
+    another model or revision is not used: the daemon starts again from an empty pool (its
+    embeddings mean nothing to this model) and the file is moved aside."""
 
     def __init__(self, path: str, tz: datetime.tzinfo, model: str, revision: str, data: dict) -> None:
         self.path = path
@@ -533,7 +613,7 @@ class VoiceprintStore:
         directory = os.path.dirname(path) or "."
         if not os.path.isdir(directory):
             raise RuntimeError(f"SPEAK_VOICEPRINT_FILE {path!r}: directory {directory!r} does not exist")
-        empty = {"version": VOICEPRINT_FILE_VERSION, "model": model, "revision": revision, "enrolled": None,
+        empty = {"version": VOICEPRINT_FILE_VERSION, "model": model, "revision": revision, "prints": [],
                  "windows": []}
         if not os.path.exists(path):
             log.warning("voiceprint: %s does not exist; labels are unverified until the voiceprint is learned "
@@ -541,32 +621,29 @@ class VoiceprintStore:
             return cls(path, tz, model, revision, empty)
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        if _valid_v1(data):
-            data = _from_v1(data)
-            log.warning("voiceprint: %s is version 1 (enrol_voice %s); read as version %d, the anchor is that "
-                        "voiceprint; written as version %d at the next change", path, data["enrolled"]["enrolled_at"],
-                        VOICEPRINT_FILE_VERSION, VOICEPRINT_FILE_VERSION)
-        if not _valid_file(data):
-            raise RuntimeError(f"voiceprint file {path!r} is not version {VOICEPRINT_FILE_VERSION} with fields "
-                               f"{VOICEPRINT_FIELDS}, enrolled null or {ENROLLED_FIELDS}, and at most "
-                               f"{POOL_MAX_WINDOWS} windows {WINDOW_FIELDS}, every embedding a finite, non-zero "
-                               f"{EMBEDDING_DIM}-d vector")
+        try:
+            data, converted = read_voiceprint(data)
+        except ValueError as e:
+            raise RuntimeError(f"voiceprint file {path!r} is {e}") from None
+        if converted is not None:
+            log.warning("voiceprint: %s is version %d; read as version %d with %d print(s) named %r; written "
+                        "as version %d at the next change", path, converted, VOICEPRINT_FILE_VERSION,
+                        len(data["prints"]), CONVERTED_PRINT_NAME, VOICEPRINT_FILE_VERSION)
         if (data["model"], data["revision"]) != (model, revision):
             kept = f"{path}.{data['revision']}.json"
             os.replace(path, kept)
             log.error("voiceprint: %s was made with %s@%s, not %s@%s; moved to %s (not deleted) and not used; "
                       "learning again from calls", path, data["model"], data["revision"], model, revision, kept)
             return cls(path, tz, model, revision, empty)
-        e = data["enrolled"]
-        if e is None:
+        if not data["prints"]:
             log.info("voiceprint: not enrolled yet, %d windows pooled from calls", len(data["windows"]))
-        else:
-            log.info("voiceprint: enrolled %s (%s, %ss of speech, %d calls), %d refinement windows",
-                     e["enrolled_at"], e["source"], e["speech_seconds"], e["calls"], len(data["windows"]))
+        for p in data["prints"]:
+            log.info("voiceprint: print %r enrolled %s (%s, %ss of speech, %d calls)", p["name"], p["enrolled_at"],
+                     p["source"], p["speech_seconds"], p["calls"])
         return cls(path, tz, model, revision, data)
 
     def _bootstrap_progress(self) -> dict | None:
-        if self._data["enrolled"] is not None:
+        if self._data["prints"]:
             return None
         windows = self._data["windows"]
         if not windows:
@@ -574,71 +651,79 @@ class VoiceprintStore:
         _, progress = bootstrap([w["call"] for w in windows], np.stack([_unit(w["embedding"]) for w in windows]))
         return progress
 
-    def current(self) -> tuple[np.ndarray | None, str | None]:
-        """(voiceprint, None), or (None, why there is none yet)."""
+    def current(self) -> tuple[dict[str, np.ndarray] | None, str | None]:
+        """({print name: embedding}, None), or (None, why there is none yet)."""
         with self._lock:
-            e = self._data["enrolled"]
+            prints = self._data["prints"]
             progress = self._progress
-            if e is not None:
-                return np.asarray(e["embedding"], dtype=np.float32), None
+            if prints:
+                return {p["name"]: np.asarray(p["embedding"], dtype=np.float32) for p in prints}, None
         return None, (f"no voiceprint enrolled yet; learning his voice from calls: {progress['seconds']:g}s "
                       f"of one voice from {progress['calls']} call(s) so far")
 
     def info(self) -> dict:
-        """{"enrolled": the enrolled fields but the embeddings, or None; "windows": how many are
-        pooled (before) or refine it (after); "learning": the bootstrap progress before, None after}."""
+        """{"prints": each print's fields but the embedding (empty before enrolment); "windows":
+        how many are pooled; "learning": the bootstrap progress before enrolment, None after}."""
         with self._lock:
-            e = self._data["enrolled"]
-            return {"enrolled": None if e is None else {k: e[k] for k in ENROLLED_FIELDS if k not in _HIDDEN},
-                    "windows": len(self._data["windows"]), "learning": self._progress}
+            return {"prints": [_shown(p) for p in self._data["prints"]], "windows": len(self._data["windows"]),
+                    "learning": self._progress}
 
-    def save(self, e: Enrolment) -> dict:
-        """Replace the voiceprint with `e` (enrol_voice, or a bootstrap): it is also the anchor,
-        and the pool and refinement windows are emptied. Returns the enrolled fields but the
-        embeddings."""
+    def save(self, e: Enrolment, name: str) -> dict:
+        """Replace every print with `e`, named `name` (enrol_voice, or a bootstrap); the pool is
+        emptied. Returns the print's fields but the embedding."""
         with self._lock:
-            data = self._enrolled(e)
-            self._write(data)
+            p = self._print(e, name)
+            self._write({**self._header(), "prints": [p], "windows": []})
             self._progress = None
-            return {k: data["enrolled"][k] for k in ENROLLED_FIELDS if k not in _HIDDEN}
+            return _shown(p)
 
-    def _enrolled(self, e: Enrolment) -> dict:
+    def add_print(self, e: Enrolment, name: str) -> dict:
+        """Add `e` as one more print named `name` (scripts/enrol_from_clips.py --add; 12.11). There
+        must be a print already and none of that name. Returns the print's fields but the embedding."""
+        with self._lock:
+            prints = self._data["prints"]
+            if not prints:
+                raise ValueError("no print enrolled yet: add_print adds to an enrolled set, save starts one")
+            if name in {p["name"] for p in prints}:
+                raise ValueError(f"a print named {name!r} is already stored")
+            p = self._print(e, name)
+            self._write({**self._header(), "prints": prints + [p], "windows": []})
+            return _shown(p)
+
+    def _header(self) -> dict:
+        return {"version": VOICEPRINT_FILE_VERSION, "model": self.model, "revision": self.revision}
+
+    def _print(self, e: Enrolment, name: str) -> dict:
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"a print needs a non-empty name, got {name!r}")
         embedding = [round(float(x), 7) for x in e.embedding]
         if not valid_embedding(embedding):
             raise ValueError(f"refusing to store a voiceprint that is not a finite, non-zero {EMBEDDING_DIM}-d vector")
-        return {"version": VOICEPRINT_FILE_VERSION, "model": self.model, "revision": self.revision,
-                "enrolled": {"embedding": embedding, "anchor": embedding, "anchor_windows": e.windows,
-                             "source": e.source, "enrolled_at": self._now(), "speech_seconds": e.speech_seconds,
-                             "windows": e.windows, "calls": e.calls, "self_scores": e.self_scores,
-                             "refined_windows": 0, "refined_at": None},
-                "windows": []}
+        return {"name": name, "embedding": embedding, "source": e.source, "enrolled_at": self._now(),
+                "speech_seconds": e.speech_seconds, "windows": e.windows, "calls": e.calls,
+                "self_scores": e.self_scores}
 
     def _now(self) -> str:
         return datetime.datetime.now(self.tz).isoformat(timespec="seconds")
 
-    def learn(self, call: str, verified: bool, windows: Callable[[], np.ndarray]) -> dict | None:
+    def learn(self, call: str, windows: Callable[[], np.ndarray]) -> dict | None:
         """One reply on a call (docs/DESIGN_REMOTE_DAEMON.md 12.6). Not enrolled: its windows
         (`windows()`, reply_windows) join the pool under `call`, the oldest beyond
         POOL_MAX_WINDOWS leave, and the pool is tried (bootstrap); a promotion is saved as the
-        voiceprint. Enrolled (by enrol_voice or a promotion; never replaced here): only a reply
-        `verified` as the owner by its own scores (every check at ACCEPT) refines it, and only with its
-        windows that reach accept_for(REFINE_MIN_SCORE) against the anchor; the voiceprint is
-        the normalized anchor * anchor_windows plus the refinement windows. Returns what happened
-        ({"action": "pooled" | "promoted" | "refined", ...}) or None when the reply was not used.
-        Raises on a bad embedding or a failed write; the stored state is then unchanged. The
-        embedding runs outside the lock; the state is read again under it."""
+        one print, named SOURCE_PASSIVE. Enrolled: the reply is not used (no print is refined:
+        12.11). Returns what happened ({"action": "pooled" | "promoted", ...}) or None when the
+        reply was not used. Raises on a bad embedding or a failed write; the stored state is
+        then unchanged. The embedding runs outside the lock; the state is read again under it."""
         with self._lock:
-            if self._data["enrolled"] is not None and not verified:
+            if self._data["prints"]:
                 return None
         vectors = windows()
         if len(vectors) == 0:
             return None
         with self._lock:
-            if self._data["enrolled"] is None:
-                return self._pool(call, vectors)
-            if not verified:        # enrolled meanwhile (enrol_voice): this reply was never checked against it
+            if self._data["prints"]:        # enrolled meanwhile (enrol_voice)
                 return None
-            return self._refine(call, vectors)
+            return self._pool(call, vectors)
 
     def _new_windows(self, call: str, vectors: np.ndarray) -> list[dict]:
         at = self._now()
@@ -658,30 +743,12 @@ class VoiceprintStore:
             self._write({**self._data, "windows": windows})
             self._progress = progress
             return {"action": "pooled", "added": len(vectors), **progress}
-        data = self._enrolled(enrolment)
-        self._write(data)
+        p = self._print(enrolment, SOURCE_PASSIVE)
+        self._write({**self._header(), "prints": [p], "windows": []})
         self._progress = None
-        stored = {k: data["enrolled"][k] for k in ENROLLED_FIELDS if k not in _HIDDEN}
+        stored = _shown(p)
         log.warning("voiceprint: learned from calls and enrolled: %s", stored)
         return {"action": "promoted", "added": len(vectors), **stored}
-
-    def _refine(self, call: str, vectors: np.ndarray) -> dict | None:
-        e = self._data["enrolled"]
-        anchor = _unit(e["anchor"])
-        threshold = accept_for(REFINE_MIN_SCORE)
-        scores = vectors @ anchor
-        good = vectors[scores >= threshold]
-        if len(good) == 0:
-            return None
-        windows = (self._data["windows"] + self._new_windows(call, good))[-POOL_MAX_WINDOWS:]
-        total = anchor * e["anchor_windows"] + np.sum([_unit(w["embedding"]) for w in windows], axis=0)
-        embedding = [round(float(x), 7) for x in total / np.linalg.norm(total)]
-        if not valid_embedding(embedding):
-            raise ValueError(f"refusing to store a voiceprint that is not a finite, non-zero {EMBEDDING_DIM}-d vector")
-        enrolled = {**e, "embedding": embedding, "refined_windows": len(windows), "refined_at": self._now()}
-        self._write({**self._data, "enrolled": enrolled, "windows": windows})
-        return {"action": "refined", "added": len(good), "offered": len(vectors), "refined_windows": len(windows),
-                "drift": round(cosine(np.asarray(embedding), anchor), 4)}
 
     def _write(self, data: dict) -> None:
         """Atomic write, then the swap in memory (the caller holds the lock)."""

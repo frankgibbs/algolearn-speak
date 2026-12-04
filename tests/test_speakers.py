@@ -65,17 +65,49 @@ def at_score(score: float) -> np.ndarray:
 
 class TestThresholds(unittest.TestCase):
     def test_the_calibrated_points_and_between(self):
-        self.assertEqual(spk.accept_for(1.0), 0.955)
-        self.assertAlmostEqual(spk.accept_for(2.5), 0.956)
-        self.assertAlmostEqual(spk.accept_for(4.5), 0.9575)
-        self.assertEqual(spk.accept_for(30.0), 0.933)
+        self.assertEqual(spk.accept_for(1.0), 0.970)
+        self.assertAlmostEqual(spk.accept_for(2.5), 0.965)
+        self.assertAlmostEqual(spk.accept_for(4.5), 0.9605)
+        self.assertEqual(spk.accept_for(30.0), 0.946)
 
-    def test_every_point_is_above_the_highest_stranger_chunk(self):
-        # scripts/calibrate_accept.py on 2026-12-02 against the B58 voiceprint (12.9).
-        highest = {2.0: 0.9549, 3.0: 0.956, 4.0: 0.960, 5.0: 0.953, 6.0: 0.942, 8.0: 0.9449, 10.0: 0.9429, 15.0: 0.932}
+    def test_every_point_is_above_the_highest_stranger_chunk_against_any_print(self):
+        # scripts/calibrate_accept.py on 2026-12-03, the max over the healthy and cold prints (12.11).
+        highest = {2.0: 0.9645, 3.0: 0.9543, 4.0: 0.9595, 5.0: 0.9506, 6.0: 0.9387, 8.0: 0.9412, 10.0: 0.9395,
+                   15.0: 0.9407}
         self.assertEqual([s for s, _ in spk.ACCEPT], sorted(highest))
         for seconds, top in highest.items():
-            self.assertGreater(spk.accept_for(seconds), top)
+            self.assertGreaterEqual(spk.accept_for(seconds), top + 0.005)
+
+
+class TestCalibrationScripts(unittest.TestCase):
+    """scripts/calibrate_accept.py: the ACCEPT point from a stranger maximum, and the file reader
+    the calibration scripts share with the store (design 12.11)."""
+
+    def test_the_accept_point_is_the_maximum_plus_the_gpu_margin_rounded_up(self):
+        import calibrate_accept as cal
+        self.assertEqual(cal.GPU_MARGIN, 0.005)
+        self.assertEqual(cal.accept_point(0.8401), 0.846)
+        self.assertEqual(cal.accept_point(0.945), 0.95)        # already on a thousandth: kept
+
+    def test_the_reader_reads_as_the_daemon_and_refuses_what_it_sets_aside(self):
+        import calibrate_accept as cal
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        path = os.path.join(d, "voiceprint.json")
+        v1 = {"version": 1, "model": eng.SPEAKER_MODEL, "revision": eng.SPEAKER_REVISION,
+              "embedding": OWNER_V.tolist(), "enrolled_at": "x", "speech_seconds": 30.0, "windows": 10,
+              "self_scores": {}}
+        for body, pattern in ((v1, None), (dict(v1, revision="old"), "was made with"),
+                              ({"version": 3, "model": eng.SPEAKER_MODEL, "revision": eng.SPEAKER_REVISION,
+                                "prints": [], "windows": []}, "no print"), ({"version": 9}, "not version 3")):
+            with self.subTest(pattern=pattern):
+                with open(path, "w") as f:
+                    json.dump(body, f)
+                if pattern is None:
+                    self.assertEqual(list(cal.prints_of(path)), [spk.CONVERTED_PRINT_NAME])
+                else:
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        cal.prints_of(path)
 
 
 class TestWordTimedSpans(unittest.TestCase):
@@ -144,14 +176,38 @@ class TestChunks(unittest.TestCase):
 
 
 class TestLabels(unittest.TestCase):
-    def label(self, audio, segments, words="words", voiceprint=OWNER_V, why=None, embed=by_mix, authenticated=False):
-        return spk.label_transcript(audio, segments, words, embed, voiceprint, why, authenticated)
+    def label(self, audio, segments, words="words", voiceprint=OWNER_V, why=None, embed=by_mix, authenticated=False,
+              prints=None):
+        if prints is None:
+            prints = None if voiceprint is None else {"healthy": voiceprint}
+        return spk.label_transcript(audio, segments, words, embed, prints, why, authenticated)
 
     def test_the_owner(self):
         labelled = self.label(marked((5, 1.0)), [seg(0, 5)])
         self.assertEqual((labelled.text, labelled.label), ("[speaker: Frank]\nwords", spk.OWNER))
-        self.assertEqual(labelled.checks, ({"kind": "chunk", "seconds": 5.0, "score": 1.0, "threshold": 0.954,
-                                            "reject": spk.REJECT, "passed": True},))
+        self.assertEqual(labelled.checks, ({"kind": "chunk", "seconds": 5.0, "score": 1.0, "print": "healthy",
+                                            "threshold": spk.accept_for(5.0), "reject": spk.REJECT, "passed": True},))
+
+    def test_a_chunk_is_his_when_any_print_matches(self):
+        # DECISION (Frank, 2026-12-03), design 12.11: his healthy print and his cold print; a
+        # chunk scores against each and takes the best, naming the print that matched.
+        cold = np.zeros(spk.EMBEDDING_DIM, dtype=np.float32)
+        cold[2] = 1.0
+        prints = {"healthy": OWNER_V, "cold": cold}
+        labelled = self.label(marked((5, 1.0)), [seg(0, 5)], prints=prints, embed=lambda a: cold)
+        self.assertEqual(labelled.label, spk.OWNER)
+        self.assertEqual([(c["print"], c["score"], c["passed"]) for c in labelled.checks], [("cold", 1.0, True)])
+        labelled = self.label(marked((5, 1.0)), [seg(0, 5)], prints=prints)
+        self.assertEqual([(c["print"], c["score"]) for c in labelled.checks], [("healthy", 1.0)])
+        # Under REJECT against every print: someone else, whichever print scored best.
+        labelled = self.label(marked((5, 2.0)), [seg(0, 5)], prints=prints, authenticated=True)
+        self.assertEqual(labelled.label, spk.OTHER)
+
+    def test_a_non_finite_score_against_any_print_is_unverified(self):
+        bad = np.full(spk.EMBEDDING_DIM, np.nan, dtype=np.float32)
+        with self.assertLogs("speak.speakers", "ERROR"), np.errstate(invalid="ignore", divide="ignore"):
+            labelled = self.label(marked((5, 1.0)), [seg(0, 5)], prints={"healthy": OWNER_V, "cold": bad})
+        self.assertRegex(labelled.label, r"^unverified \(verification failed: non-finite score nan against print 'cold'")
 
     def test_someone_else_is_transcribed_and_labelled(self):
         labelled = self.label(marked((5, 2.0)), [seg(0, 5)], "do the thing")
@@ -374,40 +430,63 @@ class TestStore(unittest.TestCase):
         self.assertIsNone(v)
         self.assertEqual(why, "no voiceprint enrolled yet; learning his voice from calls: 0s of one voice from "
                               "0 call(s) so far")
-        self.assertEqual(store.info(), {"enrolled": None, "windows": 0,
+        self.assertEqual(store.info(), {"prints": [], "windows": 0,
                                         "learning": {"pooled": 0, "kept": 0, "calls": 0, "seconds": 0.0,
                                                      "needs": "60s of one voice across 2 calls, each at least 15s"}})
         self.assertFalse(os.path.exists(self.path))
 
     def test_a_saved_voiceprint_survives_a_restart(self):
         with self.assertLogs("speak.speakers", "WARNING"):
-            stored = self.open().save(self.enrolment())
+            stored = self.open().save(self.enrolment(), spk.SOURCE_ACTIVE)
         self.assertNotIn("embedding", stored)
-        self.assertNotIn("anchor", stored)
-        self.assertEqual((stored["source"], stored["calls"], stored["anchor_windows"]), (spk.SOURCE_ACTIVE, 1, 10))
+        self.assertEqual((stored["name"], stored["source"], stored["calls"], stored["windows"]),
+                         (spk.SOURCE_ACTIVE, spk.SOURCE_ACTIVE, 1, 10))
         store = self.open()
         v, why = store.current()
-        np.testing.assert_allclose(v, OWNER_V)
+        self.assertEqual(list(v), [spk.SOURCE_ACTIVE])
+        np.testing.assert_allclose(v[spk.SOURCE_ACTIVE], OWNER_V)
         self.assertIsNone(why)
-        self.assertEqual(store.info(), {"enrolled": stored, "windows": 0, "learning": None})
+        self.assertEqual(store.info(), {"prints": [stored], "windows": 0, "learning": None})
         self.assertRegex(stored["enrolled_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[-+]\d\d:\d\d$")
         self.assertFalse(os.path.exists(self.path + ".tmp"))
 
+    def test_a_print_is_added_to_the_set_and_save_replaces_the_set(self):
+        # DECISION (Frank, 2026-12-03), design 12.11: a set of prints (healthy, cold).
+        with self.assertLogs("speak.speakers", "WARNING"):
+            store = self.open()
+        with self.assertRaisesRegex(ValueError, "no print enrolled yet"):
+            store.add_print(self.enrolment(), "cold")
+        self.assertFalse(os.path.exists(self.path))
+        store.save(self.enrolment(), "healthy")
+        cold = spk.Enrolment(at_score(0.5), 40.0, 13, {}, calls=4, source=spk.SOURCE_CLIPS)
+        added = store.add_print(cold, "cold")
+        self.assertEqual((added["name"], added["source"], added["calls"]), ("cold", spk.SOURCE_CLIPS, 4))
+        with self.assertRaisesRegex(ValueError, "already stored"):
+            store.add_print(cold, "cold")
+        with self.assertRaisesRegex(ValueError, "non-empty name"):
+            store.add_print(cold, "")
+        reopened = self.open()
+        v, _ = reopened.current()
+        self.assertEqual(list(v), ["healthy", "cold"])
+        np.testing.assert_allclose(v["cold"], at_score(0.5), atol=1e-6)
+        self.assertEqual([p["name"] for p in reopened.info()["prints"]], ["healthy", "cold"])
+        reopened.save(self.enrolment(), spk.SOURCE_ACTIVE)          # enrol_voice: one print again
+        self.assertEqual(list(self.open().current()[0]), [spk.SOURCE_ACTIVE])
+
     def test_another_models_voiceprint_is_not_used(self):
         with self.assertLogs("speak.speakers", "WARNING"):
-            self.open(revision="old").save(self.enrolment())
+            self.open(revision="old").save(self.enrolment(), "healthy")
         with self.assertLogs("speak.speakers", "WARNING") as logs:
             store = self.open()
         self.assertIn("learning again from calls", "".join(logs.output))
         self.assertEqual(store.current()[0], None)
-        self.assertIsNone(store.info()["enrolled"])
+        self.assertEqual(store.info()["prints"], [])
         self.assertFalse(os.path.exists(self.path))
         with open(self.path + ".old.json") as f:          # kept aside, never overwritten by learning
             self.assertEqual(json.load(f)["revision"], "old")
 
-    def test_a_version_1_enrolment_is_kept_as_his_explicit_voiceprint(self):
-        # The file enrol_voice wrote before 12.6 (production, 2026-12-02 07:22): read as an
-        # enrol_voice voiceprint, its own anchor; passive learning never replaces it.
+    def test_a_version_1_enrolment_is_read_as_one_print(self):
+        # The file enrol_voice wrote before 12.6 (production, 2026-12-02 07:22).
         v1 = {"version": 1, "model": eng.SPEAKER_MODEL, "revision": eng.SPEAKER_REVISION,
               "embedding": OWNER_V.tolist(), "enrolled_at": "2026-12-02T07:22:14-08:00", "speech_seconds": 98.0,
               "windows": 32, "self_scores": {"min": 0.627, "median": 0.956, "dropped": 1}}
@@ -416,42 +495,82 @@ class TestStore(unittest.TestCase):
         with self.assertLogs("speak.speakers", "WARNING") as logs:
             store = self.open()
         self.assertIn("version 1", "".join(logs.output))
-        np.testing.assert_allclose(store.current()[0], OWNER_V)
-        info = store.info()["enrolled"]
-        self.assertEqual((info["source"], info["anchor_windows"], info["calls"], info["refined_windows"],
-                          info["speech_seconds"]), (spk.SOURCE_ACTIVE, 32, 1, 0, 98.0))
-        self.assertIsNone(store.learn("b:1", False, lambda: voice(OTHER_V, 30, 1)))
+        np.testing.assert_allclose(store.current()[0][spk.CONVERTED_PRINT_NAME], OWNER_V)
+        (info,) = store.info()["prints"]
+        self.assertEqual((info["name"], info["source"], info["windows"], info["calls"], info["speech_seconds"]),
+                         (spk.CONVERTED_PRINT_NAME, spk.SOURCE_ACTIVE, 32, 1, 98.0))
+        self.assertIsNone(store.learn("b:1", lambda: voice(OTHER_V, 30, 1)))
         with open(self.path) as f:
             self.assertEqual(json.load(f), v1)        # untouched until a change
-        r = store.learn("b:1", True, lambda: voice(OWNER_V, 5, 2, 0.99))
-        self.assertIsNotNone(r)
+        store.add_print(self.enrolment(), "cold")
         with open(self.path) as f:
             saved = json.load(f)
-        self.assertEqual((saved["version"], saved["enrolled"]["source"], saved["enrolled"]["enrolled_at"]),
-                         (2, spk.SOURCE_ACTIVE, "2026-12-02T07:22:14-08:00"))
-        np.testing.assert_allclose(saved["enrolled"]["anchor"], OWNER_V)
+        self.assertEqual((saved["version"], [p["name"] for p in saved["prints"]], saved["prints"][0]["enrolled_at"]),
+                         (3, [spk.CONVERTED_PRINT_NAME, "cold"], "2026-12-02T07:22:14-08:00"))
+
+    def v2(self):
+        e = [1.0] + [0.0] * (spk.EMBEDDING_DIM - 1)
+        anchor = [0.0, 1.0] + [0.0] * (spk.EMBEDDING_DIM - 2)
+        return {"version": 2, "model": "m", "revision": "r",
+                "enrolled": {"embedding": e, "anchor": anchor, "anchor_windows": 10, "source": "reply_clips",
+                             "enrolled_at": "x", "speech_seconds": 60.0, "windows": 20, "calls": 2,
+                             "self_scores": {}, "refined_windows": 1, "refined_at": "y"},
+                "windows": [{"call": "b:1", "at": "x", "embedding": anchor}]}
+
+    def test_a_version_2_file_is_read_as_its_voiceprint_in_use(self):
+        # The file installed on 2026-12-03 (design 12.11): its "embedding" (the anchor with the
+        # refinement windows in it) is the print; the refinement windows are not kept.
+        with open(self.path, "w") as f:
+            json.dump(self.v2(), f)
+        with self.assertLogs("speak.speakers", "WARNING") as logs:
+            store = spk.VoiceprintStore.open(self.path, TZ, "m", "r")
+        self.assertIn("version 2", "".join(logs.output))
+        v, _ = store.current()
+        self.assertEqual(list(v), [spk.CONVERTED_PRINT_NAME])
+        np.testing.assert_allclose(v[spk.CONVERTED_PRINT_NAME], OWNER_V)
+        self.assertEqual(store.info()["windows"], 0)
+        self.assertEqual(store.info()["prints"][0]["source"], spk.SOURCE_CLIPS)
+        not_enrolled = dict(self.v2(), enrolled=None)
+        with open(self.path, "w") as f:
+            json.dump(not_enrolled, f)
+        with self.assertLogs("speak.speakers", "WARNING"):
+            store = spk.VoiceprintStore.open(self.path, TZ, "m", "r")
+        self.assertEqual((store.info()["prints"], store.info()["learning"]["pooled"]), ([], 1))
 
     def good(self):
         e = [1.0] + [0.0] * (spk.EMBEDDING_DIM - 1)
-        return {"version": 2, "model": "m", "revision": "r",
-                "enrolled": {"embedding": e, "anchor": e, "anchor_windows": 10, "source": "passive",
-                             "enrolled_at": "x", "speech_seconds": 60.0, "windows": 20, "calls": 2,
-                             "self_scores": {}, "refined_windows": 1, "refined_at": "y"},
-                "windows": [{"call": "b:1", "at": "x", "embedding": e}]}
+        p = {"name": "healthy", "embedding": e, "source": "reply_clips", "enrolled_at": "x", "speech_seconds": 60.0,
+             "windows": 20, "calls": 2, "self_scores": {}}
+        return {"version": 3, "model": "m", "revision": "r", "prints": [p, dict(p, name="cold")], "windows": []}
 
     def test_a_malformed_file_stops_the_daemon(self):
         good = self.good()
-        bodies = ["[]", '{"version": 2}', json.dumps({k: 1 for k in spk.VOICEPRINT_FIELDS}),
-                  json.dumps(dict(good, version=1)),
-                  json.dumps(dict(good, enrolled=dict(good["enrolled"], source="guess"))),
-                  json.dumps(dict(good, enrolled=dict(good["enrolled"], anchor_windows=0))),
-                  json.dumps(dict(good, windows=good["windows"] * (spk.POOL_MAX_WINDOWS + 1))),
-                  json.dumps(dict(good, windows=[{"call": 1, "at": "x", "embedding": good["windows"][0]["embedding"]}]))]
+        p = good["prints"][0]
+        window = {"call": "b:1", "at": "x", "embedding": p["embedding"]}
+        pool = dict(good, prints=[])
+        bodies = ["[]", '{"version": 3}', json.dumps({k: 1 for k in spk.VOICEPRINT_FIELDS}),
+                  json.dumps(dict(good, version=4)),
+                  json.dumps(dict(good, prints=[p, p])),                        # names must differ
+                  json.dumps(dict(good, prints=[dict(p, name="")])),
+                  json.dumps(dict(good, prints=[dict(p, source="guess")])),
+                  json.dumps(dict(good, prints=[dict(p, extra=1)])),
+                  json.dumps(dict(good, prints=[dict(p, calls="2")])),               # print metadata typed
+                  json.dumps(dict(good, prints=[dict(p, calls=0)])),
+                  json.dumps(dict(good, prints=[dict(p, windows=True)])),
+                  json.dumps(dict(good, prints=[dict(p, speech_seconds="60")])),
+                  json.dumps(dict(good, prints=[dict(p, speech_seconds=0)])),
+                  json.dumps(dict(good, prints=[dict(p, enrolled_at=None)])),
+                  json.dumps(dict(good, prints=[dict(p, self_scores=[])])),
+                  json.dumps(dict(good, prints=p)),
+                  json.dumps(dict(good, windows=[window])),                     # no pool once enrolled
+                  json.dumps(dict(pool, windows=[window] * (spk.POOL_MAX_WINDOWS + 1))),
+                  json.dumps(dict(pool, windows=[dict(window, call=1)])),
+                  json.dumps(dict(self.v2(), enrolled=dict(self.v2()["enrolled"], source="guess")))]
         for embedding in ([1.0, 0.0], [0.0] * spk.EMBEDDING_DIM, [float("nan")] + [1.0] * (spk.EMBEDDING_DIM - 1),
                           [True] * spk.EMBEDDING_DIM):
-            bodies.append(json.dumps(dict(good, enrolled=dict(good["enrolled"], embedding=embedding))))
-            bodies.append(json.dumps(dict(good, enrolled=dict(good["enrolled"], anchor=embedding))))
-            bodies.append(json.dumps(dict(good, windows=[dict(good["windows"][0], embedding=embedding)])))
+            bodies.append(json.dumps(dict(good, prints=[dict(p, embedding=embedding)])))
+            bodies.append(json.dumps(dict(pool, windows=[dict(window, embedding=embedding)])))
+            bodies.append(json.dumps(dict(self.v2(), enrolled=dict(self.v2()["enrolled"], embedding=embedding))))
         for body in bodies:
             with open(self.path, "w") as f:
                 f.write(body)
@@ -466,17 +585,18 @@ class TestStore(unittest.TestCase):
         with open(self.path, "w") as f:
             json.dump(self.good(), f)
         info = spk.VoiceprintStore.open(self.path, TZ, "m", "r").info()
-        self.assertEqual((info["enrolled"]["windows"], info["windows"]), (20, 1))
-        not_enrolled = dict(self.good(), enrolled=None)
+        self.assertEqual(([p["name"] for p in info["prints"]], info["windows"]), (["healthy", "cold"], 0))
+        e = self.good()["prints"][0]["embedding"]
+        pool = dict(self.good(), prints=[], windows=[{"call": "b:1", "at": "x", "embedding": e}])
         with open(self.path, "w") as f:
-            json.dump(not_enrolled, f)
+            json.dump(pool, f)
         self.assertEqual(spk.VoiceprintStore.open(self.path, TZ, "m", "r").info()["learning"]["pooled"], 1)
 
     def test_a_degenerate_voiceprint_is_never_stored(self):
         with self.assertLogs("speak.speakers", "WARNING"):
             store = self.open()
         with self.assertRaisesRegex(ValueError, "refusing to store"):
-            store.save(spk.Enrolment(np.zeros(spk.EMBEDDING_DIM, np.float32), 30.0, 10, {}))
+            store.save(spk.Enrolment(np.zeros(spk.EMBEDDING_DIM, np.float32), 30.0, 10, {}), "healthy")
         self.assertFalse(os.path.exists(self.path))
 
     def test_a_failed_write_keeps_the_old_voiceprint(self):
@@ -484,10 +604,10 @@ class TestStore(unittest.TestCase):
             store = self.open()
         with mock.patch.object(spk.os, "replace", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(OSError, "disk full"):
-                store.save(self.enrolment())
+                store.save(self.enrolment(), "healthy")
             with self.assertRaisesRegex(OSError, "disk full"):
-                store.learn("b:1", False, lambda: voice(OWNER_V, 5, 1))
-        self.assertEqual(store.info()["enrolled"], None)
+                store.learn("b:1", lambda: voice(OWNER_V, 5, 1))
+        self.assertEqual(store.info()["prints"], [])
         self.assertEqual(store.info()["windows"], 0)
         self.assertFalse(os.path.exists(self.path + ".tmp"))
 
@@ -579,61 +699,56 @@ class TestLearn(unittest.TestCase):
             self.store = spk.VoiceprintStore.open(self.path, TZ, "m", "r")
 
     def test_replies_pool_then_promote_across_two_calls(self):
-        unverified = False
-        r = self.store.learn("b:1", unverified, lambda: voice(OWNER_V, 10, 1))
+        r = self.store.learn("b:1", lambda: voice(OWNER_V, 10, 1))
         self.assertEqual((r["action"], r["added"], r["pooled"]), ("pooled", 10, 10))
         self.assertIn("30s of one voice from 1 call(s)", self.store.current()[1])
         reopened = spk.VoiceprintStore.open(self.path, TZ, "m", "r")
         self.assertEqual(reopened.info()["learning"]["pooled"], 10)
         with self.assertLogs("speak.speakers", "WARNING"):
-            r = reopened.learn("b:2", unverified, lambda: voice(OWNER_V, 10, 2))
-        self.assertEqual((r["action"], r["source"], r["calls"], r["windows"]), ("promoted", "passive", 2, 20))
-        self.assertGreater(float(reopened.current()[0] @ OWNER_V), 0.99)
+            r = reopened.learn("b:2", lambda: voice(OWNER_V, 10, 2))
+        self.assertEqual((r["action"], r["name"], r["source"], r["calls"], r["windows"]),
+                         ("promoted", spk.SOURCE_PASSIVE, "passive", 2, 20))
+        self.assertGreater(float(reopened.current()[0][spk.SOURCE_PASSIVE] @ OWNER_V), 0.99)
         self.assertEqual(reopened.info()["windows"], 0)
 
     def test_an_empty_reply_is_not_used(self):
-        self.assertIsNone(self.store.learn("b:1", False, lambda: np.zeros((0, spk.EMBEDDING_DIM))))
+        self.assertIsNone(self.store.learn("b:1", lambda: np.zeros((0, spk.EMBEDDING_DIM))))
         self.assertFalse(os.path.exists(self.path))
 
     def test_the_pool_keeps_the_newest(self):
         for i in range(spk.POOL_MAX_WINDOWS // 10 + 3):
-            self.store.learn("b:1", False, lambda: voice(OWNER_V, 10, i))
+            self.store.learn("b:1", lambda: voice(OWNER_V, 10, i))
         self.assertEqual(self.store.info()["windows"], spk.POOL_MAX_WINDOWS)
-        self.assertIsNone(self.store.info()["enrolled"])
+        self.assertEqual(self.store.info()["prints"], [])
 
     def enrolled(self):
-        self.store.save(spk.Enrolment(OWNER_V, 30.0, 10, {}))
+        self.store.save(spk.Enrolment(OWNER_V, 30.0, 10, {}), spk.SOURCE_ACTIVE)
 
-    def test_only_a_verified_reply_refines(self):
+    def test_an_enrolled_store_never_changes_from_replies(self):
+        # Design 12.11: no print is refined (ACCEPT is calibrated on the exact prints), so an
+        # enrolled store does not even embed the reply.
         self.enrolled()
+        with open(self.path) as f:
+            before = f.read()
         called = []
-        self.assertIsNone(self.store.learn("b:1", False, lambda: called.append(1)))
+        self.assertIsNone(self.store.learn("b:1", lambda: called.append(1)))
         self.assertEqual(called, [])
+        with open(self.path) as f:
+            self.assertEqual(f.read(), before)
 
-    def test_refinement_takes_only_windows_close_to_the_anchor(self):
-        self.enrolled()
-        vectors = np.concatenate([voice(OWNER_V, 4, 1, 0.97), voice(OWNER_V, 2, 2, 0.9)])
-        r = self.store.learn("b:1", True, lambda: vectors)
-        self.assertEqual((r["action"], r["added"], r["offered"], r["refined_windows"]), ("refined", 4, 6, 4))
-        info = self.store.info()
-        self.assertEqual((info["windows"], info["enrolled"]["refined_windows"]), (4, 4))
-        self.assertGreater(r["drift"], 0.99)
-        expected = OWNER_V * 10 + vectors[:4].sum(axis=0)
-        np.testing.assert_allclose(self.store.current()[0], expected / np.linalg.norm(expected), atol=1e-5)
-
-    def test_refinement_is_bounded_by_the_anchor(self):
-        self.enrolled()
-        for i in range(spk.POOL_MAX_WINDOWS // 10 + 5):
-            self.store.learn("b:1", True, lambda: voice(at_score(0.97).astype(np.float64), 10, i, 0.999))
-        self.assertEqual(self.store.info()["windows"], spk.POOL_MAX_WINDOWS)
-        anchor_score = float(self.store.current()[0] @ OWNER_V)
-        self.assertGreater(anchor_score, 0.96)      # the print can drift toward a nearby voice, never past it
+    def test_enrolment_while_a_reply_is_embedded_wins(self):
+        def windows():
+            self.enrolled()
+            return voice(OWNER_V, 10, 1)
+        self.assertIsNone(self.store.learn("b:1", windows))
+        self.assertEqual(list(self.store.current()[0]), [spk.SOURCE_ACTIVE])
+        self.assertEqual(self.store.info()["windows"], 0)
 
     def test_enrol_voice_resets_the_pool(self):
-        self.store.learn("b:1", False, lambda: voice(OWNER_V, 10, 1))
+        self.store.learn("b:1", lambda: voice(OWNER_V, 10, 1))
         self.enrolled()
         self.assertEqual(self.store.info()["windows"], 0)
-        self.assertEqual(self.store.info()["enrolled"]["source"], spk.SOURCE_ACTIVE)
+        self.assertEqual(self.store.info()["prints"][0]["source"], spk.SOURCE_ACTIVE)
 
 
 class TestReplyWindows(unittest.TestCase):
@@ -834,15 +949,56 @@ class TestEnrolClips(unittest.TestCase):
     def test_the_script_writes_a_file_the_daemon_opens(self):
         import enrol_from_clips as script
         out = os.path.join(self.dir, "voiceprint.json")
-        stored = script.write_voiceprint([self.keep("b:1", (30.0, 0.25))], out, TZ, by_level)
-        self.assertEqual((stored["source"], stored["windows"], stored["anchor_windows"]), (spk.SOURCE_CLIPS, 10, 10))
+        stored = script.write_voiceprint([self.keep("b:1", (30.0, 0.25))], out, TZ, by_level, "healthy")
+        self.assertEqual((stored["name"], stored["source"], stored["windows"]), ("healthy", spk.SOURCE_CLIPS, 10))
         store = spk.VoiceprintStore.open(out, TZ, eng.SPEAKER_MODEL, eng.SPEAKER_REVISION)
-        voiceprint, why = store.current()
-        np.testing.assert_allclose(voiceprint, OWNER_V, atol=1e-6)
+        voiceprints, why = store.current()
+        np.testing.assert_allclose(voiceprints["healthy"], OWNER_V, atol=1e-6)
         self.assertIsNone(why)
-        self.assertEqual(store.info()["enrolled"]["source"], spk.SOURCE_CLIPS)
         with self.assertRaisesRegex(FileExistsError, "not overwritten"):
-            script.write_voiceprint([self.keep("b:1", (30.0, 0.25))], out, TZ, by_level)
+            script.write_voiceprint([self.keep("b:1", (30.0, 0.25))], out, TZ, by_level, "healthy")
+
+    def test_the_script_adds_a_print_to_a_copy_of_a_file(self):
+        # Design 12.11: the cold print added to the installed file (here version 2), written to a
+        # new file; the installed one is unchanged.
+        import enrol_from_clips as script
+        live = os.path.join(self.dir, "live.json")
+        v2 = {"version": 2, "model": eng.SPEAKER_MODEL, "revision": eng.SPEAKER_REVISION,
+              "enrolled": {"embedding": OWNER_V.tolist(), "anchor": OWNER_V.tolist(), "anchor_windows": 10,
+                           "source": "reply_clips", "enrolled_at": "x", "speech_seconds": 30.0, "windows": 10,
+                           "calls": 1, "self_scores": {}, "refined_windows": 0, "refined_at": None},
+              "windows": []}
+        with open(live, "w") as f:
+            json.dump(v2, f)
+        out = os.path.join(self.dir, "voiceprint.json")
+        with self.assertLogs("speak.speakers", "WARNING"):
+            added = script.write_voiceprint([self.keep("b:1", (30.0, 0.5))], out, TZ, by_level, "cold", live)
+        self.assertEqual(added["name"], "cold")
+        with open(live) as f:
+            self.assertEqual(json.load(f), v2)
+        voiceprints, _ = spk.VoiceprintStore.open(out, TZ, eng.SPEAKER_MODEL, eng.SPEAKER_REVISION).current()
+        self.assertEqual(list(voiceprints), [spk.CONVERTED_PRINT_NAME, "cold"])
+        np.testing.assert_allclose(voiceprints["cold"], OTHER_V, atol=1e-6)
+        # A name already in the set, or a file of another model: refused, and no file is left.
+        again = os.path.join(self.dir, "again.json")
+        with self.assertRaisesRegex(ValueError, "already has a print named 'cold'"):
+            script.write_voiceprint([self.keep("b:1", (30.0, 0.5))], again, TZ, by_level, "cold", out)
+        self.assertFalse(os.path.exists(again))
+        # A malformed file, or one with no print: refused before enrolling, and no file is left.
+        never = mock.Mock(side_effect=AssertionError("enrolled before the --add file was checked"))
+        for body in ({"version": 3}, {"version": 3, "model": eng.SPEAKER_MODEL, "revision": eng.SPEAKER_REVISION,
+                                      "prints": [], "windows": []}):
+            with self.subTest(body=body):
+                with open(live, "w") as f:
+                    json.dump(body, f)
+                with self.assertRaisesRegex(ValueError, "not version 3|no print"):
+                    script.write_voiceprint([self.keep("b:1", (30.0, 0.5))], again, TZ, never, "cold", live)
+                self.assertFalse(os.path.exists(again))
+        with open(live, "w") as f:
+            json.dump(dict(v2, revision="old"), f)
+        with self.assertRaisesRegex(ValueError, "not made with"):
+            script.write_voiceprint([self.keep("b:1", (30.0, 0.5))], again, TZ, by_level, "cold", live)
+        self.assertFalse(os.path.exists(again))
 
 
 class TestServiceLabels(FloorServiceCase):
@@ -851,7 +1007,10 @@ class TestServiceLabels(FloorServiceCase):
         self.svc.listen(self.req(), 120, 2.0, 45)
         (_e, fields), = [(e, f) for e, f in self.link.events if e == spk.CLIP_EVENT]
         with open(os.path.join(self.svc.clips.directory, fields["clip"] + ".json")) as f:
-            self.assertEqual(json.load(f)["label"], spk.OWNER)
+            side = json.load(f)
+        self.assertEqual(side["label"], spk.OWNER)
+        # each check names the print it was scored against (calibrate_replies reads it; 12.11)
+        self.assertEqual({c["print"] for c in side["checks"]}, {"healthy"})
 
     def test_a_failed_clip_still_returns_the_labelled_reply(self):
         self.svc.clips = mock.Mock(save=mock.Mock(side_effect=OSError("disk full")))
@@ -864,6 +1023,7 @@ class TestServiceLabels(FloorServiceCase):
         self.assertEqual(self.svc.converse(self.req(), self.TEXT, 120, 2.0, 45, NEVER_LEFT)["text"], HEARD)
         (label, fields) = [(e, f) for e, f in self.link.events if e == spk.LABEL_EVENT][0]
         self.assertEqual(fields["label"], spk.OWNER)
+        self.assertEqual({c["print"] for c in fields["checks"]}, {"healthy"})
 
     def test_another_voice_is_returned_labelled(self):
         self.engines.embed = lambda audio: -FAKE_VOICE
@@ -891,7 +1051,9 @@ class TestServiceEnrol(FloorServiceCase):
         reply = self.svc.enrol_voice(self.req(), "Please talk for half a minute.", NEVER_LEFT)
         self.assertEqual(reply["text"], "hi Angie")
         self.assertEqual((reply["voiceprint"]["speech_seconds"], reply["voiceprint"]["windows"]), (30.0, 10))
-        np.testing.assert_allclose(self.svc.voiceprints.current()[0], FAKE_VOICE, rtol=1e-6)
+        voiceprints, _ = self.svc.voiceprints.current()
+        self.assertEqual(list(voiceprints), [spk.SOURCE_ACTIVE])       # every print replaced (12.11)
+        np.testing.assert_allclose(voiceprints[spk.SOURCE_ACTIVE], FAKE_VOICE, rtol=1e-6)
         self.assertIn(spk.ENROL_EVENT, [e for e, _ in self.link.events])
         self.assertEqual(self.svc.listen(self.req(), 120, 2.0, 45)["text"], HEARD)
 
@@ -899,13 +1061,13 @@ class TestServiceEnrol(FloorServiceCase):
         self.long_capture(8)
         with self.assertRaisesRegex(ValueError, "Nothing was stored"):
             self.svc.enrol_voice(self.req(), "Please talk for half a minute.", NEVER_LEFT)
-        self.assertIsNone(self.svc.voiceprints.info()["enrolled"])
+        self.assertEqual(self.svc.voiceprints.info()["prints"], [])
 
     def test_no_speech_stores_nothing(self):
         self.link.record = lambda *a, **k: tg.TIMEOUT
         with self.assertRaises(TimeoutError):
             self.svc.enrol_voice(self.req(), "Please talk for half a minute.", NEVER_LEFT)
-        self.assertIsNone(self.svc.voiceprints.info()["enrolled"])
+        self.assertEqual(self.svc.voiceprints.info()["prints"], [])
 
     def test_a_drop_during_the_capture_stores_nothing(self):
         def dropped(*a, **k):
@@ -914,7 +1076,7 @@ class TestServiceEnrol(FloorServiceCase):
         with self.assertRaises(Exception) as caught:
             self.svc.enrol_voice(self.req(), "Please talk for half a minute.", NEVER_LEFT)
         self.assertIn("Telegram call ended", str(caught.exception))
-        self.assertIsNone(self.svc.voiceprints.info()["enrolled"])
+        self.assertEqual(self.svc.voiceprints.info()["prints"], [])
 
     def test_it_is_a_voiced_locked_op(self):
         self.assertIn(proto.OP_ENROL_VOICE, proto.LOCKED_OPS)
@@ -923,10 +1085,10 @@ class TestServiceEnrol(FloorServiceCase):
 
 class TestClient(unittest.TestCase):
     def test_the_enrolment_result(self):
-        reply = {"voiceprint": {"speech_seconds": 30.0, "windows": 10, "self_scores": {"median": 0.97},
+        reply = {"voiceprint": {"name": "enrol_voice", "speech_seconds": 30.0, "windows": 10, "self_scores": {"median": 0.97},
                                 "enrolled_at": "2026-12-02T10:00:00-08:00"}, "text": "hello", "held_seconds": 0.0}
         result = client._enrol_voice_result(reply)
-        self.assertIn("enrolled: 30s of speech in 10 windows", result)
+        self.assertIn("enrolled print enrol_voice: 30s of speech in 10 windows", result)
         self.assertIn("heard (unlabelled): hello", result)
 
     def test_the_docstrings_say_who_gives_instructions(self):

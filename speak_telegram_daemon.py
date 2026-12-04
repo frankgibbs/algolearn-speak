@@ -972,10 +972,10 @@ class SpeakService:
         # Queued, not waited for (design 14.8): the speaker check runs while it plays.
         self._after_capture(lambda: self.link.queue_cue(chime_pcm(), TTS_RATE))   # captured
         t0 = time.time()
-        voiceprint, why = self.voiceprints.current()
+        voiceprints, why = self.voiceprints.current()
         call = self.key(self.link.info()["generation"])
-        authenticated = voiceprint is not None and self._authenticated_call == call
-        labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprint, why, authenticated)
+        authenticated = voiceprints is not None and self._authenticated_call == call
+        labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprints, why, authenticated)
         # A reply scored as Frank (the label he is shown) authenticates the call (DECISION (Frank,
         # 2026-12-02), design 12.7). Before authentication, labelled Frank means every chunk at
         # ACCEPT; a segment under its own ACCEPT does not withhold it (2026-12-02: that gap left a
@@ -987,8 +987,8 @@ class SpeakService:
             self._authenticated_call = call
             log.info("speaker: call %s authenticated by a Frank reply", call)
         # Verified (stricter): Frank with every check, segments included, at ACCEPT, on an
-        # authenticated call too. Only such a reply refines the voiceprint (12.6), so a grey-zone,
-        # too-short, mixed or "not Frank" reply never does.
+        # authenticated call too. Recorded with the label and the clip; nothing refines a print
+        # (design 12.11).
         verified = scored_owner and all(c["passed"] for c in labelled.checks)
         log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
                  authenticated, list(labelled.checks))
@@ -996,7 +996,7 @@ class SpeakService:
         self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
                                verified=verified, checks=list(labelled.checks), **mood_fields)
         self._keep_clip(call, audio, segments, text, labelled, authenticated, verified, mood_fields)
-        self._learn_voice(call, audio, segments, verified)
+        self._learn_voice(call, audio, segments)
         return text
 
     def _read_mood(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str,
@@ -1045,16 +1045,16 @@ class SpeakService:
             log.info("reply clips: kept %s", kept)
             self.link.record_event(spk.CLIP_EVENT, call=call, **kept)
 
-    def _learn_voice(self, call: str, audio: np.ndarray, segments: list[spk.Segment], verified: bool) -> None:
+    def _learn_voice(self, call: str, audio: np.ndarray, segments: list[spk.Segment]) -> None:
         """Passive enrolment (owner decision 2026-12-02, docs/DESIGN_REMOTE_DAEMON.md 12.6): every
         reply on a call is offered to the voiceprint store, keyed by this call. Before enrolment
-        its windows join the pool (and may promote it); after, only a reply verified as Frank by
-        its own scores refines it. The words and their label are already decided: a failure here (the model, the write)
+        its windows join the pool (and may promote it); after, the store does not use it (no
+        print is refined: 12.11). The words and their label are already decided: a failure here (the model, the write)
         is logged and recorded as LEARN_FAILED_EVENT, the reply is not used, and the transcript is
         returned as labelled."""
         t0 = time.time()
         try:
-            learned = self.voiceprints.learn(call, verified, lambda: spk.reply_windows(audio, segments, self.engines.embed))
+            learned = self.voiceprints.learn(call, lambda: spk.reply_windows(audio, segments, self.engines.embed))
         except Exception as e:
             log.exception("voiceprint: learning from this reply failed; the reply was not used")
             self.link.record_event(spk.LEARN_FAILED_EVENT, call=call, error=f"{type(e).__name__}: {e}")
@@ -1172,7 +1172,8 @@ class SpeakService:
         """The owner's voiceprint (docs/DESIGN_REMOTE_DAEMON.md 12.3): `text` (asking him to talk
         alone for about half a minute) is spoken as converse speaks, then one long capture
         (proto.ENROL_* limits), Whisper, and speak_speakers.enrol over its speech. A good one
-        replaces the stored voiceprint; a refused one (too little speech, not one consistent
+        replaces every stored print with this one, named SOURCE_ACTIVE (design 12.11: ACCEPT is
+        then no longer calibrated on the set, so a new calibration follows); a refused one (too little speech, not one consistent
         voice) stores nothing and raises ValueError saying why. The chime plays either way:
         the words were heard. Reply {"voiceprint": the stored fields but the embedding, "text":
         the words, unlabelled}. A hold that expired during `text` ends as converse's does.
@@ -1203,7 +1204,7 @@ class SpeakService:
             return self._hold_expired(sess, "enrol_voice", spoken, {})
         audio, segments, words = captured
         enrolment = spk.enrol(audio, segments, self.engines.embed)   # ValueError: nothing stored
-        stored = self.voiceprints.save(enrolment)
+        stored = self.voiceprints.save(enrolment, spk.SOURCE_ACTIVE)
         self._authenticated_call = None   # a new voiceprint: the call is verified again against it (12.7)
         log.info("voiceprint enrolled by %r: %s", sess.speaker.project, stored)
         self.link.record_event(spk.ENROL_EVENT, project=sess.speaker.project, source=spk.SOURCE_ACTIVE,

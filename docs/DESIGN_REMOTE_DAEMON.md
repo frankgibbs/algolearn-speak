@@ -1042,7 +1042,8 @@ The builder's design (Verified against the code at commit time):
   `voiceprint_enrolled`; until then `current()` says "no voiceprint enrolled
   yet; learning his voice from calls: <s> of one voice from <n> call(s) so
   far", and the daemon status shows the progress.
-- **Refinement after enrolment.** Only a reply verified as Frank by its own
+- **Refinement after enrolment (removed on 2026-12-03 by 12.11: no print is
+  refined; the text below is the history).** Only a reply verified as Frank by its own
   scores (label Frank with every check at ACCEPT, not a reply labelled Frank
   by the per-call rule of 12.7) refines the voiceprint, on an authenticated
   call too, where every reply is scored (12.7, second amendment) (`_refine`,
@@ -1053,7 +1054,8 @@ The builder's design (Verified against the code at commit time):
   voiceprint becomes the normalized sum of the anchor weighted by its window
   count and the refinement windows (the newest 200). An explicit enrolment
   stays the anchor; `enrol_voice` again replaces anchor and windows.
-- **Store.** `voiceprint.json` is version 2 (`VOICEPRINT_FILE_VERSION`,
+- **Store (superseded on 2026-12-03 by 12.11: version 3, a set of named
+  prints; the text below is the history).** `voiceprint.json` is version 2 (`VOICEPRINT_FILE_VERSION`,
   `:435`): model, revision, the enrolled voiceprint (embedding, anchor, source
   `enrol_voice` or `passive`, calls, self-scores, refinement count and time)
   and the window list. A version 1 file (one `enrol_voice` voiceprint, as
@@ -1154,7 +1156,7 @@ The builder's design (`label_transcript`, `speak_speakers.py:174`):
   the voiceprint. With no voiceprint nothing is authenticated. The
   `speaker_label` event records `authenticated` and `verified` beside the
   checks; `verified` (every check, segments included, at ACCEPT) is stricter
-  and is what refines the voiceprint (12.6).
+  and was what refined the voiceprint (12.6) until 12.11 removed refinement.
 - **Risk:** on an authenticated call, another voice that scores at or above
   REJECT (26% of 3 s impostor windows in 12.4), says under 2 s in all, or
   says a sentence under 2 s inside a chunk that reads Frank, is labelled
@@ -1308,7 +1310,7 @@ The builder's design (`ReplyClips`, `speak_speakers.py`; `_keep_clip`,
 - Passive refinement (12.6) already adds windows to the voiceprint only from a
   reply verified by score (every check at ACCEPT) and only its windows that
   reach the refine threshold against the anchor, so the recalibration does not
-  need learning paused.
+  need learning paused. (Since 12.11 no print is refined at all.)
 
 ### 12.9 Voiceprint from reply clips, ACCEPT re-tuned to it (DECISION (Frank, 2026-12-02))
 
@@ -1335,7 +1337,8 @@ How it is installed (the builder's design):
   beside `enrol_voice` and `passive` that the store accepts.
 - `scripts/enrol_from_clips.py` runs on a workstation, never in the container.
   It reads clips copied out with `docker cp` and writes a version 2 voiceprint
-  file through `VoiceprintStore.save`. It refuses an existing output file.
+  file through `VoiceprintStore.save` (since 12.11: version 3, a named print
+  with `--name`, or added to a copy of an existing file with `--add`). It refuses an existing output file.
 - Install, in this order: deploy the code first, because an older image
   refuses a `reply_clips` file at start. Copy the live file out and back in as
   `voiceprint.json.0722-backup`. While no call is connected, `docker cp` the new
@@ -1384,10 +1387,12 @@ Limits:
   enrolment needs a new calibration run.
 - Rollback: restore `voiceprint.json.0722-backup` and revert the ACCEPT table.
 
-### 12.10 ACCEPT checked against his evening replies (PROPOSAL for Frank's decision, 2026-12-02)
+### 12.10 ACCEPT checked against his evening replies (proposal of 2026-12-02, superseded by 12.11)
 
-Status: a proposal. Nothing here is installed; the live table is still the 12.9
-one. Frank decides whether to adopt it.
+Status: not adopted. 12.11 (2026-12-03) replaced both the single print and the
+table; its calibration uses this section's method (stranger max plus 0.005,
+rounded up) taken over every print of the set. The measurements below are kept
+as the record of the single-print evening replies.
 
 What was measured (Verified, `scripts/calibrate_replies.py`, run on the Mac CPU
 over clips and the live voiceprint file copied off patrick with `docker cp`):
@@ -1473,6 +1478,104 @@ Limits:
 - Install, if adopted: the proposed table replaces `ACCEPT` in
   `speak_speakers.py`, then the usual build and `docker compose up --build -d`.
   Rollback is the 12.9 table.
+
+### 12.11 A set of voiceprints: healthy and cold (DECISION (Frank, 2026-12-03))
+
+DECISION (Frank, 2026-12-03, on a call): keep a set of voiceprints for Frank,
+his healthy print plus a print built from this week's cold-voice calls. A chunk
+is accepted as Frank if ANY print matches. The per-length ACCEPT thresholds are
+set so that no stranger recording in the test set clears ANY print. The goal: a
+cold never locks him out, and no stranger gets through.
+
+Builder decisions (made to carry out the owner's decision):
+- **Store version 3.** `voiceprint.json` holds `prints`, a list of named
+  prints (name, embedding, source, enrolled_at, speech_seconds, windows,
+  calls, self_scores; names unique), and the bootstrap `windows` pool, which
+  must be empty once there are prints. The start-up log names every print.
+- **Scoring.** `label_transcript` scores each chunk and sentence against every
+  print and keeps the best score; each check records the print that gave it
+  (`"print"`, in the `speaker_label` event and the reply clip sidecar). ACCEPT,
+  REJECT and the authentication rules of 12.7 are unchanged and apply to that
+  best score. A non-finite score against any print makes the reply unverified.
+- **No refinement.** Prints are fixed. The 12.6 refinement (reply windows
+  folded into the voiceprint) is removed: it would move a print, and every
+  moved print moves the stranger maxima the table is built on (12.10 found
+  this). A changed set needs a new calibration before it is installed.
+- **Passive bootstrap** (12.6) still runs, only while there is no print; a
+  promotion saves the one-print set `passive`.
+- **`enrol_voice` replaces the whole set** with one print named
+  `enrol_voice`, and the table must then be recalibrated for it.
+- **Older files.** A version 1 or 2 file is read as one print named
+  `healthy` (the version 2 file installed on 2026-12-03 was his healthy
+  print, the B58 enrolment with its 12.6 refinement windows already in its
+  embedding); the version 2 refinement windows are dropped. It is written as
+  version 3 at the next change.
+- **Tooling.** `scripts/enrol_from_clips.py --name NAME [--add FILE]` writes
+  a new file holding one print, or a copy of FILE with the print added (FILE
+  unchanged; FILE's model, prints and the name are checked before enrolling).
+  `scripts/calibrate_accept.py` and `scripts/calibrate_replies.py` read the
+  file with the store's own reader (`read_voiceprint`) and take the maximum
+  over its prints.
+
+The cold print (Verified, built on the Mac CPU from reply clips copied off
+patrick with `docker cp`): every 2026-12-03 reply clip not labelled "not
+Frank" or mixed, from 07:38 to 14:36 PT, 93 clips over 16 calls
+(190ea1e4:1-4, 491c66c5:1-5, e05ea849:1, 2, 3, 6, 7, 8, 12). Enrolment: 249.8 s
+of speech, 67 windows, self-consistency min 0.839, median 0.929, 16 windows
+dropped; cosine 0.988 to the healthy print. The later calls of the day
+(491c66c5:6 to 14) are held out of it. All of 2026-12-03 together was
+refused by `enrol` (38 of 167 windows off the voice, over the 20% limit), so
+the print is the morning-to-afternoon set.
+
+Calibration (Verified): the 12.10 method, taken over both prints. LibriSpeech
+dev-clean, 40 speakers, 240 s each through an Opus round trip, non-overlapping
+chunks (12,720 in all). ACCEPT at each length is the higher of the two stranger
+maxima plus 0.005, rounded up to the thousandth.
+
+| Chunk | Stranger max, healthy | Stranger max, cold | ACCEPT (12.11) | 12.9 ACCEPT |
+|---|---|---|---|---|
+| 2 s | 0.9560 | 0.9645 | 0.970 | 0.955 |
+| 3 s | 0.9543 | 0.9438 | 0.960 | 0.957 |
+| 4 s | 0.9595 | 0.9535 | 0.965 | 0.961 |
+| 5 s | 0.9506 | 0.9424 | 0.956 | 0.954 |
+| 6 s | 0.9387 | 0.9355 | 0.944 | 0.943 |
+| 8 s | 0.9412 | 0.9352 | 0.947 | 0.945 |
+| 10 s | 0.9395 | 0.9350 | 0.945 | 0.943 |
+| 15 s | 0.9293 | 0.9407 | 0.946 | 0.933 |
+
+Stranger chunks that clear any print under the new table: 0. Under the 12.9
+table with the healthy print alone: 1 (at 2 s).
+
+His chunk pass rate, before (healthy print, 12.9 table) and after (both
+prints, the new table) (Verified, CPU, replies with 2 s of speech or more, as
+the daemon scores):
+
+| Replies | Chunks | Before | After |
+|---|---|---|---|
+| 2026-12-03, held out of the cold print (491c66c5:6 to 14) | 38 | 44.7% | 55.3% |
+| 2026-12-03, all (the cold print's own clips included) | 81 | 37.0% | 46.9% |
+| 2026-12-02 evening, healthy voice (22f1918f:3, ecea8eca:1, 08f8286c:1) | 135 | 53.3% | 54.1% |
+
+Authentication, each call replayed in order: every held-out call that
+authenticated before authenticates on the same reply after, and two more
+replies authenticate. Over all of 2026-12-03, two calls that never
+authenticated now do (e05ea849:1 at reply 3, e05ea849:8 at reply 4), and one
+(190ea1e4:2, one scored reply) no longer does. On the healthy evening calls
+every call authenticates on the same reply as before; chunks of 15 s and over
+pass less (78% to 44%, 9 chunks) because the 15 s point rose to 0.946 with the
+cold print's stranger max.
+
+Limits: chunks under 4 s still almost never pass (the 2 s point rose to
+0.970). The table is tied to this set; adding, replacing or re-enrolling any
+print needs `scripts/calibrate_accept.py` rerun on the new file first.
+
+Install, in order: deploy the code first (an older image refuses a version 3
+file at start); while no call is connected, back up the live file on the
+`speak_state` volume, `docker cp` the version 3 file (the live file with the
+cold print added by `enrol_from_clips.py --add`) over it, and recreate the
+container; the start-up log must name the prints `healthy` and `cold`.
+Rollback: restore the backed-up file and revert the commit (the old code reads
+the version 2 backup; the new code would read it as the one print `healthy`).
 
 ## 13. Emotional speech, both directions (owner request 2026-12-02)
 

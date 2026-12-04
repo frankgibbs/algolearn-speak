@@ -1,4 +1,4 @@
-"""Check passive enrolment (speak_speakers.bootstrap, learn's refinement; docs/DESIGN_REMOTE_DAEMON.md 12.6)
+"""Check passive enrolment (speak_speakers.bootstrap; docs/DESIGN_REMOTE_DAEMON.md 12.6)
 against other voices mixed into the pool.
 
 Same corpus and channel as scripts/calibrate_speaker.py: LibriSpeech dev-clean (40 speakers), every
@@ -11,8 +11,8 @@ calls of 16 windows (48 s) each are built with a share of the intruder's windows
 run on them. Printed per share: how often a voiceprint is promoted, and for those promoted the
 false "Frank" rate of the intruder's and of every other speaker's held-out windows against it at
 accept_for(3 s), the false "not Frank" rate of the owner's, and the share of the intruder's
-windows inside the voiceprint. Also: a call that is wholly the intruder's, and the refinement
-gate (impostor windows against an anchor at accept_for(3 s)).
+windows inside the voiceprint. Also: a call that is wholly the intruder's. (The refinement gate
+check went with refinement itself: design 12.11.)
 
     .venv/bin/python scripts/calibrate_passive.py /path/to/LibriSpeech/dev-clean
 """
@@ -118,18 +118,6 @@ def main() -> None:
         e, _ = spk.bootstrap(["call0"] * CALL_WINDOWS + ["call1"] * CALL_WINDOWS, vectors)
         blocked += e is None
     print(f"\na whole call of another voice: promotion blocked for {blocked}/{len(names)}")
-    # Refinement gate: each speaker's clean print as the anchor; every other speaker's test windows.
-    anchors = {}
-    for s in names:
-        e, _ = spk.bootstrap(["call0"] * CALL_WINDOWS + ["call1"] * CALL_WINDOWS, data[s][0])
-        if e is not None:
-            anchors[s] = e.embedding.astype(np.float64)
-    imp, tgt = [], []
-    for s, a in anchors.items():
-        tgt.append(np.mean(data[s][1] @ a >= accept3))
-        imp.append(np.mean(np.concatenate([data[o][1] for o in names if o != s]) @ a >= accept3))
-    print(f"clean pools promoted: {len(anchors)}/{len(names)}; refinement gate at {accept3:.3f}: owner windows pass "
-          f"{np.mean(tgt):.1%}, other speakers' windows pass {np.mean(imp):.2%}")
 
 
 if __name__ == "__main__":

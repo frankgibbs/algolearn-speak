@@ -409,7 +409,7 @@ def temp_voiceprints(enrolled: bool = True) -> spk.VoiceprintStore:
     store = spk.VoiceprintStore.open(os.path.join(tmp, "voiceprint.json"), zoneinfo.ZoneInfo("America/Los_Angeles"),
                                      eng.SPEAKER_MODEL, eng.SPEAKER_REVISION)
     if enrolled:
-        store.save(spk.Enrolment(FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0}))
+        store.save(spk.Enrolment(FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0}), "healthy")
     weakref.finalize(store, shutil.rmtree, tmp, True)
     return store
 
@@ -1367,36 +1367,23 @@ class TestCallAuthentication(HoldServiceCase):
         self.assertTrue(self.hear(self.near(spk.REJECT + 0.01)).startswith("[speaker: Frank]\n"))
         self.assertEqual(self.labels(), [(spk.OWNER, False, True), (spk.OTHER, True, False), (spk.OWNER, True, False)])
 
-    def test_refinement_on_an_authenticated_call_takes_only_verified_replies(self):
-        # 12.6 and 12.7: replies on an authenticated call are scored, so one that clears every
-        # check refines the print; grey-zone, too-short, mixed and "not Frank" replies never do.
-        offered: list[bool] = []
-        learn = self.svc.voiceprints.learn
-
-        def spy(call, verified, windows):
-            offered.append(verified)
-            return learn(call, verified, windows)
-        self.svc.voiceprints.learn = spy
+    def test_an_enrolled_voiceprint_never_changes_on_a_call(self):
+        # Design 12.11: no print is refined from replies, verified or not; the stored prints are
+        # the ones ACCEPT was calibrated on.
+        with open(self.svc.voiceprints.path) as f:
+            before = f.read()
         self.hear(FAKE_VOICE)                                    # authenticates, verified
-        refined = [f for e, f in self.link.events if e == spk.LEARN_EVENT]
-        self.assertEqual([f["action"] for f in refined], ["refined"])
-        self.hear(self.near(0.86))                               # grey zone: Frank, not verified
-        self.hear(self.near(0.5))                                # not Frank
-        self.assertTrue(self.replay([([(0.0, 1.0)], [])])[0].startswith("[speaker: Frank]"))   # too short: not verified
-        texts = self.replay([([(0.0, 2.04), (3.06, 4.88), (5.22, 8.36), (9.26, 12.2)],
-                              [0.99, 0.99, 0.5])])  # mixed: passing chunks, the 3.14 s sentence under REJECT
-        self.assertTrue(texts[0].startswith("[speaker: mixed]"), texts[0])
-        self.hear(FAKE_VOICE)                                    # verified on the authenticated call
-        self.assertEqual(offered, [True, False, False, False, False, True])
-        self.assertEqual(self.labels(), [(spk.OWNER, False, True), (spk.OWNER, True, False), (spk.OTHER, True, False),
-                                         (spk.OWNER, True, False), (spk.MIXED, True, False), (spk.OWNER, True, True)])
-        refined = [f for e, f in self.link.events if e == spk.LEARN_EVENT]
-        self.assertEqual([f["action"] for f in refined], ["refined", "refined"])
+        self.hear(self.near(0.86))                               # grey zone
+        self.hear(FAKE_VOICE)
+        self.assertEqual([e for e, _ in self.link.events if e in (spk.LEARN_EVENT, spk.LEARN_FAILED_EVENT)], [])
+        with open(self.svc.voiceprints.path) as f:
+            self.assertEqual(f.read(), before)
 
     def test_a_new_voiceprint_ends_the_calls_authentication(self):
         self.hear(FAKE_VOICE)
         self.svc._authenticated_call = self.svc.key(1)
-        self.svc.voiceprints.save(spk.Enrolment(FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0}))
+        self.svc.voiceprints.save(spk.Enrolment(FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0}),
+                                  "healthy")
         with mock.patch.object(spk, "enrol", lambda audio, segments, embed: spk.Enrolment(
                 FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0})):
             self.svc.enrol_voice(self.sess, "Talk to me for a bit.", NEVER_LEFT)
@@ -1404,7 +1391,7 @@ class TestCallAuthentication(HoldServiceCase):
         self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: unverified"))
 
     def test_a_learning_error_leaves_the_reply_as_labelled(self):
-        def broken(call, verified, windows):
+        def broken(call, windows):
             raise OSError("disk full")
         self.svc.voiceprints.learn = broken
         with self.assertLogs("speak", "ERROR"):
