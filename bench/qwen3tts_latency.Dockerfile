@@ -1,4 +1,4 @@
-# Throwaway image for bench/qwen3tts_latency.py and bench/qwen3tts_voice_probe.py, run as a gpuq job (DESIGN_REMOTE_DAEMON.md 13.4).
+# Throwaway image for bench/qwen3tts_latency.py, bench/qwen3tts_voice_probe.py and bench/qwen3tts_palette.py, run as a gpuq job (DESIGN_REMOTE_DAEMON.md 13.4).
 # Not the speak image. Build from the repo root:
 #   docker build -f bench/qwen3tts_latency.Dockerfile -t registry.home.arpa:5000/speak/qwen3tts-bench:<tag> .
 # gcc: torch.compile's Triton backend builds a small C launcher at run time.
@@ -12,4 +12,4 @@ RUN pip install --no-cache-dir qwen-tts==0.1.1 nvidia-ml-py==13.580.82 \
     && python -c "import torch, torchaudio, qwen_tts, flash_attn; print(torch.__version__, torchaudio.__version__, flash_attn.__version__)"
 
 WORKDIR /bench
-COPY bench/qwen3tts_latency.py bench/qwen3tts_graphs.py bench/qwen3tts_voice_probe.py /bench/
+COPY bench/qwen3tts_latency.py bench/qwen3tts_graphs.py bench/qwen3tts_voice_probe.py bench/qwen3tts_palette.py /bench/
