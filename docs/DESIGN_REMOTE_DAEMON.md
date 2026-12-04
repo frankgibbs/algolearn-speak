@@ -1889,6 +1889,102 @@ state done).**
   `neutral_06.wav`, `warm_06.wav` and `amused_06.wav`. Every sentence at both
   precisions is in the same folder tree, under `fp32/` and `bf16/`.
 
+**Measured: Qwen3-TTS speed-ups (2026-12-03, gpuq jobs
+`speak-tts-bench-qwen3tts-speed-20261203a` and `…-20261203b`, client
+`jaidyn`, pinned to patrick for the RTX 3060, both state done, exit 0).**
+- Question: can Qwen3-TTS on the 3060 reach RTF < 1 with no stall inside a
+  sentence? Each variant changes one thing from the 2026-12-02 bf16 run and
+  runs as its own process: same 8 Lester sentences, same three emotion
+  conditions, same seed, speaker `Aiden`, bf16, SDPA. Each variant first runs
+  3 warm-up sentences, which are not counted. Variant A re-measures the old
+  setup inside the same job.
+- How it ran: `bench/qwen3tts_latency.py` with new required flags `--loop`
+  (`hf` or `graph`), `--compile` (`off` or `layers`), `--attn`
+  (`flash_attention_2` added), `--warmup` and `--max-seq-len` (1024). Image
+  `registry.home.arpa:5000/speak/qwen3tts-bench:speed-20261203`
+  (`sha256:d48a693d…`, from `bench/qwen3tts_latency.Dockerfile`, which now
+  adds gcc for Triton and the flash-attn 2.8.3 wheel). Raw results:
+  `bench/results-qwen3tts-speed-20261203/{a,b}/<variant>/results.json`, plus
+  `job.json` and `stdout.log` for each job.
+- The 0.6B model (`Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`, revision `85e237c`,
+  Apache-2.0) was not in the NAS archive. It was downloaded from Hugging Face
+  and archived in `comfyui-archive/audio_tts/Qwen3-TTS-12Hz-0.6B-CustomVoice/`
+  (13 files, md5 verified on the QNAP). Its `speech_tokenizer/model.safetensors`
+  is md5-identical to the 1.7B's. The gpuq input set is
+  `jaidyn-inputs/speak-qwen3tts-customvoice-0b6-85e237c`.
+- The graph loop (`bench/qwen3tts_graphs.py`) replaces `talker.generate`
+  with its own loop. That loop uses a static KV cache: one CUDA graph runs the
+  talker's one-frame decode step, and a second runs the code predictor's whole
+  15-step loop for one frame, sampling included. The method is adapted from
+  `faster-qwen3-tts` 0.5.4 (MIT), which needs transformers 5 and so was not
+  used directly. Sampling matches qwen-tts's: temperature 0.9, top-k 50,
+  repetition penalty 1.05 and the same suppressed tokens. Correctness was
+  checked on CPU with `bench/qwen3tts_graphs_parity.py`. With greedy decoding,
+  the static-cache loop (run eagerly) gives codec frames identical to
+  qwen-tts's own generate on two sentences of the 0.6B and on one sentence of
+  the 1.7B. The 1.7B check covers the talker-to-predictor projection, which the
+  0.6B lacks. With sampling, the graph runs' audio lengths fall in the same
+  range as the baseline's: 1.12 to 6.48 s against 1.12 to 6.32 s.
+- Results on patrick's RTX 3060, min / median / max over all 24 sentences
+  (8 sentences × 3 emotions). The stall column is each sentence's longest
+  playback stall:
+
+  | Variant | First audio | RTF | Longest stall | Peak VRAM (NVML) |
+  |---|---|---|---|---|
+  | A: 1.7B, HF loop (baseline re-run) | 312 / 320 / 343 ms | 1.65 / 1.70 / 1.76 | 0.9 / 3.0 / 4.4 s | 4795 MiB |
+  | B: 0.6B, HF loop | 313 / 319 / 330 ms | 1.65 / 1.69 / 1.71 | 1.5 / 4.1 / 11.4 s | 3503 MiB |
+  | C: 1.7B, HF loop, `torch.compile` per decoder layer | 310 / 324 / 369 ms | 1.67 / 1.73 / 1.99 | 0.9 / 3.2 / 6.6 s | 4839 MiB |
+  | D: 1.7B, CUDA-graph loop, chunks of 8 | 109 / 110 / 132 ms | 0.48 / 0.49 / 0.54 | 131 / 132 / 136 ms | 5159 MiB |
+  | E: 1.7B, HF loop, flash-attn 2 | 359 / 365 / 429 ms | 1.93 / 1.94 / 2.12 | 1.4 / 4.1 / 6.3 s | 4769 MiB |
+  | F: as D, chunks of 4 | 110 / 111 / 142 ms | 0.54 / 0.54 / 0.58 | 0 / 0 / 1.3 ms | 5181 MiB |
+  | G: as D, chunks of 2 | 109 / 111 / 114 ms | 0.61 / 0.64 / 0.65 | 0 / 0 / 0 ms | 5189 MiB |
+
+  All variants decode their first chunk after 2 frames and keep 25 frames of
+  left context. A to E then decode every 8 frames.
+- What the numbers show:
+  - The HF loop is bound by per-step overhead, not by the GPU's arithmetic.
+    The 0.6B model, with half the talker width, runs at the same RTF as the
+    1.7B (1.69 against 1.70).
+  - Removing that overhead with CUDA graphs cuts RTF from 1.70 to 0.49, and
+    first audio from 320 ms to 110 ms.
+  - D's remaining ~132 ms stall comes from the chunk schedule. A 2-frame first
+    chunk holds 160 ms of audio. The next 8 frames take about 313 ms to
+    generate at RTF 0.49, so the listener waits. With 4-frame chunks (F), the
+    longest stall over 24 sentences is 1.3 ms. With 2-frame chunks (G), it is
+    0. Smaller chunks cost RTF (0.54 and 0.64) because they mean more decoder
+    calls.
+  - `torch.compile` per layer gave nothing. Dynamo hit its recompile limit (8)
+    on both the talker and predictor layers, on the DynamicCache's
+    `is_initialized` guard and a KV stride mismatch, so most calls ran
+    uncompiled. Its first warm-up sentence took 24.5 s to first audio. It was
+    not tuned further: the graph loop already removes the overhead that
+    compile would target.
+  - flash-attn 2 is slower than SDPA at batch 1 (RTF 1.94 against 1.70).
+  - Graph capture adds 1.2 s after model load. The first sentence after
+    capture took 298 to 304 ms to first audio, and later ones about 110 ms.
+- Combination: the graph loop was the only winner, so nothing else was
+  combined with it. Only its chunk size was varied (F, G).
+- 0.6B and emotion: qwen-tts 0.1.1's `generate_custom_voice` drops `instruct`
+  for the 0.6B model. The bench passes the instruction to `model.generate`
+  anyway, to see what the model does with it. Across the 8 sentences, speaking
+  rate falls from 2.96 words/s (neutral) to 2.44 (warm) and 1.89 (amused), and
+  the level falls about 2 dB. Amused sentence 6 ran to 16.5 s of audio, where
+  the 1.7B gives 5.3 s. The 1.7B over the same three conditions: 3.61, 3.72 and
+  3.37 words/s. Median pitch per condition (librosa pyin) differs by up to 13
+  Hz between two runs of the same condition (A and D, neutral), so pitch
+  cannot show emotion in a sample this size. On the 0.6B, an instruction drags
+  the speech out instead of changing its tone. Nobody has listened to the
+  files.
+- **Verdict against the bar:** the 1.7B CustomVoice on the RTX 3060, in bf16
+  with the CUDA-graph loop and 4-frame chunks, streams at RTF 0.54. It gives
+  first audio in 110 to 142 ms and no stall over 1.3 ms in any of the 24
+  sentences, at 5.2 GB VRAM. That meets RTF < 1 with no stall inside a
+  sentence. The 0.6B model, `torch.compile` and flash-attn each give no
+  speed-up. None of this is wired into the daemon.
+- WAVs for every sentence of every variant are under
+  `Multimedia/jaidyn-assets/unreviewed/speak-tts-bench-qwen3tts-speed-20261203a/attempt-1/<variant>/`
+  (A to E) and `…-20261203b/attempt-1/<variant>/` (F, G).
+
 **Decision: the mood tag format.**
 - The model writes `[mood: amused]` at the start of a sentence. That mood holds
   for the following sentences until the next tag.

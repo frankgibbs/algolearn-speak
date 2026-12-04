@@ -1,0 +1,525 @@
+{
+ "run_at": "2026-12-04T03:06:07Z",
+ "job": "speak-tts-bench-qwen3tts-speed-20261203a",
+ "gpu": "NVIDIA GeForce RTX 3060",
+ "precision": "bf16",
+ "talker_dtype": "torch.bfloat16",
+ "speech_tokenizer_dtype": "torch.bfloat16",
+ "attn_implementation": "sdpa",
+ "loop": "hf",
+ "compile": "layers",
+ "max_seq_len": null,
+ "tts_model_size": "1b7",
+ "instruction_note": null,
+ "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice",
+ "speaker": "Aiden",
+ "language": "English",
+ "generation": {
+  "do_sample": true,
+  "top_k": 50,
+  "top_p": 1.0,
+  "temperature": 0.9,
+  "repetition_penalty": 1.05,
+  "subtalker_dosample": true,
+  "subtalker_top_k": 50,
+  "subtalker_top_p": 1.0,
+  "subtalker_temperature": 0.9,
+  "max_new_tokens": 8192
+ },
+ "streaming": {
+  "first_chunk_frames": 2,
+  "chunk_frames": 8,
+  "left_context_frames": 25,
+  "frame_ms": 80
+ },
+ "versions": {
+  "python": "3.11.13",
+  "torch": "2.8.0+cu128",
+  "cuda": "12.8",
+  "transformers": "4.57.3",
+  "qwen_tts": "0.1.1 (pinned in the image)"
+ },
+ "load_s": 2.75,
+ "setup_s": 1.42,
+ "warmup_sentences": [
+  {
+   "text": "Okay, let me pull that up for you right now.",
+   "words": 10,
+   "instruct": "",
+   "seed": 1234,
+   "frames": 32,
+   "chunks": 5,
+   "first_audio_ms": 24507.0,
+   "full_ms": 28841.5,
+   "audio_s": 2.56,
+   "rtf": 11.266,
+   "max_stall_ms": 2254.5,
+   "stream_vs_full_snr_db": 34.0
+  },
+  {
+   "text": "Okay, let me pull that up for you right now.",
+   "words": 10,
+   "instruct": "",
+   "seed": 1234,
+   "frames": 32,
+   "chunks": 5,
+   "first_audio_ms": 330.9,
+   "full_ms": 4611.7,
+   "audio_s": 2.56,
+   "rtf": 1.801,
+   "max_stall_ms": 2200.9,
+   "stream_vs_full_snr_db": 34.0
+  },
+  {
+   "text": "Okay, let me pull that up for you right now.",
+   "words": 10,
+   "instruct": "",
+   "seed": 1234,
+   "frames": 32,
+   "chunks": 5,
+   "first_audio_ms": 330.6,
+   "full_ms": 4553.8,
+   "audio_s": 2.56,
+   "rtf": 1.779,
+   "max_stall_ms": 2143.2,
+   "stream_vs_full_snr_db": 34.0
+  }
+ ],
+ "peak_vram_mib": {
+  "torch_max_allocated": 4210,
+  "torch_max_reserved": 4308,
+  "device_used_nvml": 4839,
+  "nvml_samples": 2166
+ },
+ "conditions": {
+  "neutral": {
+   "instruct": "",
+   "summary": {
+    "first_audio_ms": {
+     "min": 320.6,
+     "median": 325.95000000000005,
+     "p95": 360.6,
+     "max": 360.6
+    },
+    "full_ms": {
+     "min": 2310.5,
+     "median": 6766.75,
+     "p95": 10371.2,
+     "max": 10371.2
+    },
+    "rtf": {
+     "min": 1.725,
+     "median": 1.7295,
+     "p95": 1.805,
+     "max": 1.805
+    },
+    "max_stall_ms": {
+     "min": 1179.7,
+     "median": 3079.25,
+     "p95": 4600.9,
+     "max": 4600.9
+    }
+   },
+   "sentences": [
+    {
+     "text": "Sure, I can do that.",
+     "words": 5,
+     "instruct": "",
+     "seed": 1234,
+     "frames": 16,
+     "chunks": 3,
+     "first_audio_ms": 330.8,
+     "full_ms": 2310.5,
+     "audio_s": 1.28,
+     "rtf": 1.805,
+     "max_stall_ms": 1179.7,
+     "stream_vs_full_snr_db": 40.0
+    },
+    {
+     "text": "The job finished about ten minutes ago, and it passed.",
+     "words": 10,
+     "instruct": "",
+     "seed": 1235,
+     "frames": 42,
+     "chunks": 6,
+     "first_audio_ms": 322.0,
+     "full_ms": 5795.4,
+     "audio_s": 3.36,
+     "rtf": 1.725,
+     "max_stall_ms": 2750.1,
+     "stream_vs_full_snr_db": 29.4
+    },
+    {
+     "text": "That one is blocked on you, so here is the question.",
+     "words": 11,
+     "instruct": "",
+     "seed": 1236,
+     "frames": 37,
+     "chunks": 6,
+     "first_audio_ms": 323.4,
+     "full_ms": 5220.2,
+     "audio_s": 2.96,
+     "rtf": 1.764,
+     "max_stall_ms": 2363.3,
+     "stream_vs_full_snr_db": 37.2
+    },
+    {
+     "text": "I checked the logs on patrick and nothing restarted overnight.",
+     "words": 10,
+     "instruct": "",
+     "seed": 1237,
+     "frames": 41,
+     "chunks": 6,
+     "first_audio_ms": 320.6,
+     "full_ms": 5666.3,
+     "audio_s": 3.28,
+     "rtf": 1.728,
+     "max_stall_ms": 2625.6,
+     "stream_vs_full_snr_db": 33.7
+    },
+    {
+     "text": "Two of the three forex pairs came in, and the third one is still running on Mattie.",
+     "words": 17,
+     "instruct": "",
+     "seed": 1238,
+     "frames": 56,
+     "chunks": 8,
+     "first_audio_ms": 329.6,
+     "full_ms": 7738.1,
+     "audio_s": 4.48,
+     "rtf": 1.727,
+     "max_stall_ms": 3408.4,
+     "stream_vs_full_snr_db": 19.5
+    },
+    {
+     "text": "Before we change anything, I want to measure how fast it is, because nobody has timed it yet.",
+     "words": 18,
+     "instruct": "",
+     "seed": 1239,
+     "frames": 67,
+     "chunks": 10,
+     "first_audio_ms": 324.1,
+     "full_ms": 9272.7,
+     "audio_s": 5.36,
+     "rtf": 1.73,
+     "max_stall_ms": 4136.2,
+     "stream_vs_full_snr_db": 22.7
+    },
+    {
+     "text": "The short answer is yes, but the cost is about four hundred milliseconds before you hear the first word.",
+     "words": 19,
+     "instruct": "",
+     "seed": 1240,
+     "frames": 75,
+     "chunks": 11,
+     "first_audio_ms": 327.8,
+     "full_ms": 10371.2,
+     "audio_s": 6.0,
+     "rtf": 1.729,
+     "max_stall_ms": 4592.8,
+     "stream_vs_full_snr_db": 24.6
+    },
+    {
+     "text": "If that sounds right to you, I will start the agents now and come back on the call when the numbers land.",
+     "words": 22,
+     "instruct": "",
+     "seed": 1241,
+     "frames": 74,
+     "chunks": 10,
+     "first_audio_ms": 360.6,
+     "full_ms": 10245.9,
+     "audio_s": 5.92,
+     "rtf": 1.731,
+     "max_stall_ms": 4600.9,
+     "stream_vs_full_snr_db": 23.2
+    }
+   ]
+  },
+  "warm": {
+   "instruct": "Speak in a warm, friendly and reassuring tone.",
+   "summary": {
+    "first_audio_ms": {
+     "min": 309.6,
+     "median": 319.25,
+     "p95": 335.0,
+     "max": 335.0
+    },
+    "full_ms": {
+     "min": 2809.7,
+     "median": 6990.6,
+     "p95": 10188.7,
+     "max": 10188.7
+    },
+    "rtf": {
+     "min": 1.666,
+     "median": 1.692,
+     "p95": 1.756,
+     "max": 1.756
+    },
+    "max_stall_ms": {
+     "min": 1366.7,
+     "median": 3070.1499999999996,
+     "p95": 4402.1,
+     "max": 4402.1
+    }
+   },
+   "sentences": [
+    {
+     "text": "Sure, I can do that.",
+     "words": 5,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1234,
+     "frames": 20,
+     "chunks": 4,
+     "first_audio_ms": 323.2,
+     "full_ms": 2809.7,
+     "audio_s": 1.6,
+     "rtf": 1.756,
+     "max_stall_ms": 1366.7,
+     "stream_vs_full_snr_db": 43.5
+    },
+    {
+     "text": "The job finished about ten minutes ago, and it passed.",
+     "words": 10,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1235,
+     "frames": 43,
+     "chunks": 7,
+     "first_audio_ms": 324.4,
+     "full_ms": 5944.7,
+     "audio_s": 3.44,
+     "rtf": 1.728,
+     "max_stall_ms": 2732.7,
+     "stream_vs_full_snr_db": 26.7
+    },
+    {
+     "text": "That one is blocked on you, so here is the question.",
+     "words": 11,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1236,
+     "frames": 32,
+     "chunks": 5,
+     "first_audio_ms": 324.4,
+     "full_ms": 4418.8,
+     "audio_s": 2.56,
+     "rtf": 1.726,
+     "max_stall_ms": 2014.4,
+     "stream_vs_full_snr_db": 39.3
+    },
+    {
+     "text": "I checked the logs on patrick and nothing restarted overnight.",
+     "words": 10,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1237,
+     "frames": 37,
+     "chunks": 6,
+     "first_audio_ms": 312.1,
+     "full_ms": 4948.5,
+     "audio_s": 2.96,
+     "rtf": 1.672,
+     "max_stall_ms": 2136.1,
+     "stream_vs_full_snr_db": 34.4
+    },
+    {
+     "text": "Two of the three forex pairs came in, and the third one is still running on Mattie.",
+     "words": 17,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1238,
+     "frames": 60,
+     "chunks": 9,
+     "first_audio_ms": 315.3,
+     "full_ms": 8036.5,
+     "audio_s": 4.8,
+     "rtf": 1.674,
+     "max_stall_ms": 3407.6,
+     "stream_vs_full_snr_db": 17.4
+    },
+    {
+     "text": "Before we change anything, I want to measure how fast it is, because nobody has timed it yet.",
+     "words": 18,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1239,
+     "frames": 67,
+     "chunks": 10,
+     "first_audio_ms": 309.6,
+     "full_ms": 9037.0,
+     "audio_s": 5.36,
+     "rtf": 1.686,
+     "max_stall_ms": 3909.3,
+     "stream_vs_full_snr_db": 25.5
+    },
+    {
+     "text": "The short answer is yes, but the cost is about four hundred milliseconds before you hear the first word.",
+     "words": 19,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1240,
+     "frames": 75,
+     "chunks": 11,
+     "first_audio_ms": 335.0,
+     "full_ms": 10188.7,
+     "audio_s": 6.0,
+     "rtf": 1.698,
+     "max_stall_ms": 4402.1,
+     "stream_vs_full_snr_db": 25.4
+    },
+    {
+     "text": "If that sounds right to you, I will start the agents now and come back on the call when the numbers land.",
+     "words": 22,
+     "instruct": "Speak in a warm, friendly and reassuring tone.",
+     "seed": 1241,
+     "frames": 66,
+     "chunks": 9,
+     "first_audio_ms": 311.7,
+     "full_ms": 8795.4,
+     "audio_s": 5.28,
+     "rtf": 1.666,
+     "max_stall_ms": 3839.7,
+     "stream_vs_full_snr_db": 24.1
+    }
+   ]
+  },
+  "amused": {
+   "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+   "summary": {
+    "first_audio_ms": {
+     "min": 311.8,
+     "median": 324.1,
+     "p95": 368.6,
+     "max": 368.6
+    },
+    "full_ms": {
+     "min": 2059.6,
+     "median": 7588.95,
+     "p95": 13900.9,
+     "max": 13900.9
+    },
+    "rtf": {
+     "min": 1.665,
+     "median": 1.7875,
+     "p95": 1.987,
+     "max": 1.987
+    },
+    "max_stall_ms": {
+     "min": 947.8,
+     "median": 3652.65,
+     "p95": 6643.9,
+     "max": 6643.9
+    }
+   },
+   "sentences": [
+    {
+     "text": "Sure, I can do that.",
+     "words": 5,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1234,
+     "frames": 15,
+     "chunks": 3,
+     "first_audio_ms": 311.8,
+     "full_ms": 2059.6,
+     "audio_s": 1.2,
+     "rtf": 1.716,
+     "max_stall_ms": 947.8,
+     "stream_vs_full_snr_db": 41.3
+    },
+    {
+     "text": "The job finished about ten minutes ago, and it passed.",
+     "words": 10,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1235,
+     "frames": 40,
+     "chunks": 6,
+     "first_audio_ms": 314.1,
+     "full_ms": 5363.1,
+     "audio_s": 3.2,
+     "rtf": 1.676,
+     "max_stall_ms": 2329.0,
+     "stream_vs_full_snr_db": 35.1
+    },
+    {
+     "text": "That one is blocked on you, so here is the question.",
+     "words": 11,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1236,
+     "frames": 41,
+     "chunks": 6,
+     "first_audio_ms": 313.3,
+     "full_ms": 5461.8,
+     "audio_s": 3.28,
+     "rtf": 1.665,
+     "max_stall_ms": 2428.5,
+     "stream_vs_full_snr_db": 32.9
+    },
+    {
+     "text": "I checked the logs on patrick and nothing restarted overnight.",
+     "words": 10,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1237,
+     "frames": 44,
+     "chunks": 7,
+     "first_audio_ms": 314.4,
+     "full_ms": 6232.1,
+     "audio_s": 3.52,
+     "rtf": 1.77,
+     "max_stall_ms": 2894.8,
+     "stream_vs_full_snr_db": 31.2
+    },
+    {
+     "text": "Two of the three forex pairs came in, and the third one is still running on Mattie.",
+     "words": 17,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1238,
+     "frames": 59,
+     "chunks": 9,
+     "first_audio_ms": 333.8,
+     "full_ms": 8945.8,
+     "audio_s": 4.72,
+     "rtf": 1.895,
+     "max_stall_ms": 4410.5,
+     "stream_vs_full_snr_db": 25.1
+    },
+    {
+     "text": "Before we change anything, I want to measure how fast it is, because nobody has timed it yet.",
+     "words": 18,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1239,
+     "frames": 69,
+     "chunks": 10,
+     "first_audio_ms": 354.6,
+     "full_ms": 10969.8,
+     "audio_s": 5.52,
+     "rtf": 1.987,
+     "max_stall_ms": 5515.5,
+     "stream_vs_full_snr_db": 23.1
+    },
+    {
+     "text": "The short answer is yes, but the cost is about four hundred milliseconds before you hear the first word.",
+     "words": 19,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1240,
+     "frames": 92,
+     "chunks": 13,
+     "first_audio_ms": 336.7,
+     "full_ms": 13900.9,
+     "audio_s": 7.36,
+     "rtf": 1.889,
+     "max_stall_ms": 6643.9,
+     "stream_vs_full_snr_db": 22.5
+    },
+    {
+     "text": "If that sounds right to you, I will start the agents now and come back on the call when the numbers land.",
+     "words": 22,
+     "instruct": "Speak with dry amusement, wry and lightly amused, as if holding back a smile.",
+     "seed": 1241,
+     "frames": 79,
+     "chunks": 11,
+     "first_audio_ms": 368.6,
+     "full_ms": 11406.6,
+     "audio_s": 6.32,
+     "rtf": 1.805,
+     "max_stall_ms": 5118.0,
+     "stream_vs_full_snr_db": 19.4
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,86 @@
+2026-12-04T03:13:52.938854937Z === VARIANT f-graph-chunk4-1b7 ===
+2026-12-04T03:13:56.863481727Z /bin/sh: 1: sox: not found
+2026-12-04T03:13:56.863613902Z SoX could not be found!
+2026-12-04T03:13:56.863618873Z 
+2026-12-04T03:13:56.863620653Z     If you do not have SoX, proceed here:
+2026-12-04T03:13:56.863622131Z      - - - http://sox.sourceforge.net/ - - -
+2026-12-04T03:13:56.863623547Z 
+2026-12-04T03:13:56.863624891Z     If you do (or think that you should) have SoX, double-check your
+2026-12-04T03:13:56.863626372Z     path variables.
+2026-12-04T03:13:56.863627738Z     
+2026-12-04T03:14:00.030070855Z loaded 1b7 in 2.7 s on NVIDIA GeForce RTX 3060, bf16, loop graph, compile off, attn sdpa
+2026-12-04T03:14:01.200151550Z graph capture / compile set-up 1.2 s
+2026-12-04T03:14:02.916882003Z warm-up 1: first audio 303.7 ms, full 1658.9 ms, rtf 0.741
+2026-12-04T03:14:04.172295885Z warm-up 2: first audio 110.3 ms, full 1220.2 ms, rtf 0.545
+2026-12-04T03:14:05.419653569Z warm-up 3: first audio 109.6 ms, full 1212.6 ms, rtf 0.541
+2026-12-04T03:14:06.189439463Z neutral 1: first 110.3 ms, full 737.2 ms, audio 1.28 s, rtf 0.576, stall 0.0 ms, snr 37.3
+2026-12-04T03:14:07.971071014Z neutral 2: first 110.4 ms, full 1717.2 ms, audio 3.12 s, rtf 0.55, stall 0.0 ms, snr 30.1
+2026-12-04T03:14:09.711448491Z neutral 3: first 110.4 ms, full 1692.1 ms, audio 3.12 s, rtf 0.542, stall 0.0 ms, snr 28.4
+2026-12-04T03:14:11.639737465Z neutral 4: first 110.9 ms, full 1865.2 ms, audio 3.44 s, rtf 0.542, stall 0.0 ms, snr 30.0
+2026-12-04T03:14:14.294854045Z neutral 5: first 110.4 ms, full 2549.2 ms, audio 4.72 s, rtf 0.54, stall 0.0 ms, snr 22.1
+2026-12-04T03:14:17.259826748Z neutral 6: first 110.2 ms, full 2890.9 ms, audio 5.36 s, rtf 0.539, stall 0.0 ms, snr 23.1
+2026-12-04T03:14:20.506351102Z neutral 7: first 110.1 ms, full 3169.6 ms, audio 5.92 s, rtf 0.535, stall 0.3 ms, snr 22.3
+2026-12-04T03:14:23.586603120Z neutral 8: first 111.3 ms, full 3005.6 ms, audio 5.6 s, rtf 0.537, stall 0.0 ms, snr 17.6
+2026-12-04T03:14:24.255184570Z warm 1: first 111.6 ms, full 613.1 ms, audio 1.12 s, rtf 0.547, stall 0.0 ms, snr 46.6
+2026-12-04T03:14:25.948013981Z warm 2: first 110.7 ms, full 1630.6 ms, audio 3.04 s, rtf 0.536, stall 0.0 ms, snr 26.2
+2026-12-04T03:14:27.814692073Z warm 3: first 110.8 ms, full 1803.3 ms, audio 3.36 s, rtf 0.537, stall 0.0 ms, snr 28.5
+2026-12-04T03:14:29.608265726Z warm 4: first 111.1 ms, full 1732.9 ms, audio 3.2 s, rtf 0.542, stall 0.0 ms, snr 31.3
+2026-12-04T03:14:32.158044764Z warm 5: first 110.8 ms, full 2480.7 ms, audio 4.64 s, rtf 0.535, stall 0.0 ms, snr 21.6
+2026-12-04T03:14:35.080950241Z warm 6: first 110.4 ms, full 2824.6 ms, audio 5.28 s, rtf 0.535, stall 0.0 ms, snr 22.6
+2026-12-04T03:14:38.440712005Z warm 7: first 141.8 ms, full 3281.6 ms, audio 6.0 s, rtf 0.547, stall 0.0 ms, snr 22.4
+2026-12-04T03:14:41.627728691Z warm 8: first 111.1 ms, full 3111.8 ms, audio 5.76 s, rtf 0.54, stall 1.3 ms, snr 18.5
+2026-12-04T03:14:42.434806220Z amused 1: first 112.4 ms, full 775.6 ms, audio 1.36 s, rtf 0.57, stall 0.2 ms, snr 38.7
+2026-12-04T03:14:44.239867540Z amused 2: first 110.5 ms, full 1743.0 ms, audio 3.2 s, rtf 0.545, stall 0.0 ms, snr 29.5
+2026-12-04T03:14:46.218912510Z amused 3: first 110.7 ms, full 1914.1 ms, audio 3.52 s, rtf 0.544, stall 0.0 ms, snr 27.7
+2026-12-04T03:14:48.054029385Z amused 4: first 110.9 ms, full 1771.5 ms, audio 3.28 s, rtf 0.54, stall 0.7 ms, snr 29.7
+2026-12-04T03:14:50.582840874Z amused 5: first 111.0 ms, full 2459.1 ms, audio 4.56 s, rtf 0.539, stall 0.0 ms, snr 22.1
+2026-12-04T03:14:53.807254755Z amused 6: first 111.2 ms, full 3148.8 ms, audio 5.84 s, rtf 0.539, stall 0.0 ms, snr 19.8
+2026-12-04T03:14:57.381440333Z amused 7: first 111.1 ms, full 3494.4 ms, audio 6.48 s, rtf 0.539, stall 0.3 ms, snr 22.8
+2026-12-04T03:15:00.599899974Z amused 8: first 112.0 ms, full 3153.5 ms, audio 5.84 s, rtf 0.54, stall 0.1 ms, snr 23.8
+2026-12-04T03:15:00.610948851Z {"gpu": "NVIDIA GeForce RTX 3060", "precision": "bf16", "tts_model_size": "1b7", "loop": "graph", "compile": "off", "attn_implementation": "sdpa", "load_s": 2.65, "setup_s": 1.17, "peak_vram_mib": {"torch_max_allocated": 4324, "torch_max_reserved": 4582, "device_used_nvml": 5181, "nvml_samples": 626}}
+2026-12-04T03:15:00.610963580Z neutral {"first_audio_ms": {"min": 110.1, "median": 110.4, "p95": 111.3, "max": 111.3}, "full_ms": {"min": 737.2, "median": 2207.2, "p95": 3169.6, "max": 3169.6}, "rtf": {"min": 0.535, "median": 0.541, "p95": 0.576, "max": 0.576}, "max_stall_ms": {"min": 0.0, "median": 0.0, "p95": 0.3, "max": 0.3}}
+2026-12-04T03:15:00.610966711Z warm {"first_audio_ms": {"min": 110.4, "median": 110.94999999999999, "p95": 141.8, "max": 141.8}, "full_ms": {"min": 613.1, "median": 2142.0, "p95": 3281.6, "max": 3281.6}, "rtf": {"min": 0.535, "median": 0.5385, "p95": 0.547, "max": 0.547}, "max_stall_ms": {"min": 0.0, "median": 0.0, "p95": 1.3, "max": 1.3}}
+2026-12-04T03:15:00.610969263Z amused {"first_audio_ms": {"min": 110.5, "median": 111.05, "p95": 112.4, "max": 112.4}, "full_ms": {"min": 775.6, "median": 2186.6, "p95": 3494.4, "max": 3494.4}, "rtf": {"min": 0.539, "median": 0.54, "p95": 0.57, "max": 0.57}, "max_stall_ms": {"min": 0.0, "median": 0.05, "p95": 0.7, "max": 0.7}}
+2026-12-04T03:15:01.513601859Z === VARIANT g-graph-chunk2-1b7 ===
+2026-12-04T03:15:05.254040899Z /bin/sh: 1: sox: not found
+2026-12-04T03:15:05.254135066Z SoX could not be found!
+2026-12-04T03:15:05.254148354Z 
+2026-12-04T03:15:05.254151220Z     If you do not have SoX, proceed here:
+2026-12-04T03:15:05.254153316Z      - - - http://sox.sourceforge.net/ - - -
+2026-12-04T03:15:05.254155746Z 
+2026-12-04T03:15:05.254157651Z     If you do (or think that you should) have SoX, double-check your
+2026-12-04T03:15:05.254159633Z     path variables.
+2026-12-04T03:15:05.254161595Z     
+2026-12-04T03:15:08.476729384Z loaded 1b7 in 2.7 s on NVIDIA GeForce RTX 3060, bf16, loop graph, compile off, attn sdpa
+2026-12-04T03:15:09.638739632Z graph capture / compile set-up 1.2 s
+2026-12-04T03:15:11.688508292Z warm-up 1: first audio 304.4 ms, full 1991.8 ms, rtf 0.889
+2026-12-04T03:15:13.117654463Z warm-up 2: first audio 110.4 ms, full 1394.2 ms, rtf 0.622
+2026-12-04T03:15:14.546527246Z warm-up 3: first audio 109.8 ms, full 1393.9 ms, rtf 0.622
+2026-12-04T03:15:15.363697838Z neutral 1: first 111.1 ms, full 786.9 ms, audio 1.28 s, rtf 0.615, stall 0.0 ms, snr 37.3
+2026-12-04T03:15:17.404718581Z neutral 2: first 110.4 ms, full 1977.7 ms, audio 3.12 s, rtf 0.634, stall 0.0 ms, snr 29.9
+2026-12-04T03:15:19.428008019Z neutral 3: first 110.0 ms, full 1977.2 ms, audio 3.12 s, rtf 0.634, stall 0.0 ms, snr 26.3
+2026-12-04T03:15:21.678116627Z neutral 4: first 109.7 ms, full 2185.1 ms, audio 3.44 s, rtf 0.635, stall 0.0 ms, snr 29.5
+2026-12-04T03:15:24.773173385Z neutral 5: first 110.7 ms, full 3013.0 ms, audio 4.72 s, rtf 0.638, stall 0.0 ms, snr 21.6
+2026-12-04T03:15:28.273273237Z neutral 6: first 110.2 ms, full 3427.0 ms, audio 5.36 s, rtf 0.639, stall 0.0 ms, snr 22.9
+2026-12-04T03:15:32.123428613Z neutral 7: first 111.8 ms, full 3774.1 ms, audio 5.92 s, rtf 0.638, stall 0.0 ms, snr 21.9
+2026-12-04T03:15:35.764935408Z neutral 8: first 110.4 ms, full 3567.5 ms, audio 5.6 s, rtf 0.637, stall 0.0 ms, snr 17.8
+2026-12-04T03:15:36.482694187Z warm 1: first 109.4 ms, full 687.9 ms, audio 1.12 s, rtf 0.614, stall 0.0 ms, snr 44.4
+2026-12-04T03:15:38.451120247Z warm 2: first 109.2 ms, full 1903.7 ms, audio 3.04 s, rtf 0.626, stall 0.0 ms, snr 25.1
+2026-12-04T03:15:40.633059608Z warm 3: first 110.8 ms, full 2113.0 ms, audio 3.36 s, rtf 0.629, stall 0.0 ms, snr 28.2
+2026-12-04T03:15:42.725083090Z warm 4: first 113.8 ms, full 2030.1 ms, audio 3.2 s, rtf 0.634, stall 0.0 ms, snr 30.7
+2026-12-04T03:15:45.744651527Z warm 5: first 111.8 ms, full 2951.4 ms, audio 4.64 s, rtf 0.636, stall 0.0 ms, snr 21.9
+2026-12-04T03:15:49.182171655Z warm 6: first 110.8 ms, full 3365.0 ms, audio 5.28 s, rtf 0.637, stall 0.0 ms, snr 21.5
+2026-12-04T03:15:53.103476430Z warm 7: first 110.2 ms, full 3843.9 ms, audio 6.0 s, rtf 0.641, stall 0.0 ms, snr 22.5
+2026-12-04T03:15:56.853516983Z warm 8: first 111.4 ms, full 3674.0 ms, audio 5.76 s, rtf 0.638, stall 0.0 ms, snr 18.3
+2026-12-04T03:15:57.767572291Z amused 1: first 110.8 ms, full 881.9 ms, audio 1.36 s, rtf 0.648, stall 0.0 ms, snr 37.0
+2026-12-04T03:15:59.833940083Z amused 2: first 110.6 ms, full 2019.9 ms, audio 3.2 s, rtf 0.631, stall 0.0 ms, snr 28.6
+2026-12-04T03:16:02.158071616Z amused 3: first 110.9 ms, full 2237.7 ms, audio 3.52 s, rtf 0.636, stall 0.0 ms, snr 26.5
+2026-12-04T03:16:04.307879340Z amused 4: first 110.8 ms, full 2087.5 ms, audio 3.28 s, rtf 0.636, stall 0.0 ms, snr 29.1
+2026-12-04T03:16:07.290158033Z amused 5: first 111.7 ms, full 2912.2 ms, audio 4.56 s, rtf 0.639, stall 0.0 ms, snr 21.3
+2026-12-04T03:16:11.111709386Z amused 6: first 111.4 ms, full 3745.0 ms, audio 5.84 s, rtf 0.641, stall 0.0 ms, snr 18.8
+2026-12-04T03:16:15.348936364Z amused 7: first 112.0 ms, full 4154.7 ms, audio 6.48 s, rtf 0.641, stall 0.0 ms, snr 22.1
+2026-12-04T03:16:19.181635672Z amused 8: first 111.5 ms, full 3741.7 ms, audio 5.84 s, rtf 0.641, stall 0.0 ms, snr 23.4
+2026-12-04T03:16:19.259923788Z {"gpu": "NVIDIA GeForce RTX 3060", "precision": "bf16", "tts_model_size": "1b7", "loop": "graph", "compile": "off", "attn_implementation": "sdpa", "load_s": 2.72, "setup_s": 1.16, "peak_vram_mib": {"torch_max_allocated": 4324, "torch_max_reserved": 4590, "device_used_nvml": 5189, "nvml_samples": 728}}
+2026-12-04T03:16:19.259983064Z neutral {"first_audio_ms": {"min": 109.7, "median": 110.4, "p95": 111.8, "max": 111.8}, "full_ms": {"min": 786.9, "median": 2599.05, "p95": 3774.1, "max": 3774.1}, "rtf": {"min": 0.615, "median": 0.636, "p95": 0.639, "max": 0.639}, "max_stall_ms": {"min": 0.0, "median": 0.0, "p95": 0.0, "max": 0.0}}
+2026-12-04T03:16:19.260003417Z warm {"first_audio_ms": {"min": 109.2, "median": 110.8, "p95": 113.8, "max": 113.8}, "full_ms": {"min": 687.9, "median": 2532.2, "p95": 3843.9, "max": 3843.9}, "rtf": {"min": 0.614, "median": 0.635, "p95": 0.641, "max": 0.641}, "max_stall_ms": {"min": 0.0, "median": 0.0, "p95": 0.0, "max": 0.0}}
+2026-12-04T03:16:19.260322209Z amused {"first_audio_ms": {"min": 110.6, "median": 111.15, "p95": 112.0, "max": 112.0}, "full_ms": {"min": 881.9, "median": 2574.95, "p95": 4154.7, "max": 4154.7}, "rtf": {"min": 0.631, "median": 0.64, "p95": 0.648, "max": 0.648}, "max_stall_ms": {"min": 0.0, "median": 0.0, "p95": 0.0, "max": 0.0}}

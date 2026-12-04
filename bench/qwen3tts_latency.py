@@ -25,6 +25,20 @@ Per sentence it records:
   later chunk past the moment it is due (0 = no gap);
 - stream_vs_full_snr_db: the streamed waveform against one decode of all frames.
 
+Speed-up variants (2026-12-03), one per process, chosen by required flags:
+- --loop hf: qwen-tts's own talker.generate (transformers generate, a nested generate
+  for the code predictor per frame), streamed through the talker's forward;
+- --loop graph: bench/qwen3tts_graphs.py replaces talker.generate with a loop on a
+  StaticCache whose talker decode step and code-predictor 15-step loop are CUDA graphs;
+- --compile layers: torch.compile(dynamic=True) on every decoder layer of the talker
+  and the code predictor (default mode, no CUDA graphs); --compile off: none;
+- --attn flash_attention_2 (flash-attn) beside sdpa and eager;
+- --model may be the 0.6B CustomVoice. qwen-tts's generate_custom_voice drops the
+  instruction for 0.6B models; this script calls model.generate directly, so the
+  instruction is fed to the 0.6B model anyway, to hear whether it follows it.
+--warmup sentences (the same warm-up text) run after load and any graph capture or
+compilation, before the measured sentences.
+
 It also records model load time, peak VRAM (torch max allocated and reserved, and the
 device's used memory from NVML sampled every 100 ms), the GPU and the precision.
 
@@ -56,6 +70,8 @@ import transformers
 
 import qwen_tts
 from qwen_tts import Qwen3TTSModel
+
+from qwen3tts_graphs import GraphGenerate
 
 WARMUP = "Okay, let me pull that up for you right now."
 # The same eight typical Lester sentences the IndexTTS2 run used (5 to 22 words).
@@ -112,7 +128,8 @@ class VramSampler:
 class Streamer:
     """Collects codec frames from the talker's forward and decodes chunks inline."""
 
-    def __init__(self, tts: Qwen3TTSModel, first_chunk: int, chunk: int, left_context: int):
+    def __init__(self, tts: Qwen3TTSModel, first_chunk: int, chunk: int, left_context: int,
+                 hook_forward: bool):
         self.tts = tts
         self.talker = tts.model.talker
         self.tokenizer = tts.model.speech_tokenizer
@@ -121,14 +138,15 @@ class Streamer:
         self.first_chunk = first_chunk
         self.chunk = chunk
         self.left_context = left_context
-        self._orig_forward = self.talker.forward
-        # functools.wraps keeps the original signature visible: transformers' generate
-        # validates its model kwargs against inspect.signature(forward).
-        @functools.wraps(self._orig_forward)
-        def forward(*args, **kwargs):
-            return self._forward(*args, **kwargs)
+        if hook_forward:
+            self._orig_forward = self.talker.forward
+            # functools.wraps keeps the original signature visible: transformers' generate
+            # validates its model kwargs against inspect.signature(forward).
+            @functools.wraps(self._orig_forward)
+            def forward(*args, **kwargs):
+                return self._forward(*args, **kwargs)
 
-        self.talker.forward = forward
+            self.talker.forward = forward
         self.reset(None)
 
     def reset(self, t0):
@@ -152,17 +170,22 @@ class Streamer:
     def _forward(self, *args, **kwargs):
         out = self._orig_forward(*args, **kwargs)
         codec_ids = out.hidden_states[1]
-        if codec_ids is not None and not self.done:
-            frame = codec_ids[0]
-            if int(frame[0]) == self.eos:
-                self.done = True
-            else:
-                self.frames.append(frame)
-                pending = len(self.frames) - self.emitted
-                need = self.first_chunk if self.emitted == 0 else self.chunk
-                if pending >= need:
-                    self._decode(len(self.frames))
+        if codec_ids is not None:
+            self.on_frame(codec_ids[0])
         return out
+
+    def on_frame(self, frame: torch.Tensor):
+        """One codec frame [16] as it is generated."""
+        if self.done:
+            return
+        if int(frame[0]) == self.eos:
+            self.done = True
+            return
+        self.frames.append(frame)
+        pending = len(self.frames) - self.emitted
+        need = self.first_chunk if self.emitted == 0 else self.chunk
+        if pending >= need:
+            self._decode(len(self.frames))
 
     def flush(self):
         if len(self.frames) > self.emitted:
@@ -247,7 +270,12 @@ def main() -> int:
     ap.add_argument("--dtype", required=True, choices=sorted(DTYPES))
     ap.add_argument("--speaker", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--attn", required=True, choices=["sdpa", "eager"])
+    ap.add_argument("--attn", required=True, choices=["sdpa", "eager", "flash_attention_2"])
+    ap.add_argument("--loop", required=True, choices=["hf", "graph"])
+    ap.add_argument("--compile", required=True, choices=["off", "layers"])
+    ap.add_argument("--warmup", type=int, required=True)
+    ap.add_argument("--max-seq-len", type=int, required=True,
+                    help="graph loop: static KV length (prefill + frames)")
     ap.add_argument("--first-chunk-frames", type=int, required=True)
     ap.add_argument("--chunk-frames", type=int, required=True)
     ap.add_argument("--left-context", type=int, required=True)
@@ -272,11 +300,43 @@ def main() -> int:
     speakers = tts.get_supported_speakers()
     if args.speaker.lower() not in speakers:
         raise BenchError(f"speaker {args.speaker} not in {speakers}")
-    streamer = Streamer(tts, args.first_chunk_frames, args.chunk_frames, args.left_context)
-    print(f"loaded in {load_s:.1f} s on {gpu}, {args.dtype}", flush=True)
+    model_size = tts.model.tts_model_size
+    print(f"loaded {model_size} in {load_s:.1f} s on {gpu}, {args.dtype}, loop {args.loop}, "
+          f"compile {args.compile}, attn {args.attn}", flush=True)
+    if args.warmup < 1:
+        raise BenchError("--warmup must be at least 1")
 
-    cold = synthesize(tts, streamer, WARMUP, args.speaker, "", SEED)
-    print(f"cold first sentence: first audio {cold['first_audio_ms']} ms, full {cold['full_ms']} ms", flush=True)
+    gen_kwargs = tts._merge_generate_kwargs()
+    t0 = time.perf_counter()
+    if args.compile == "layers":
+        layers = list(tts.model.talker.model.layers) + list(tts.model.talker.code_predictor.model.layers)
+        for layer in layers:
+            layer.compile(dynamic=True)
+    graph = None
+    if args.loop == "graph":
+        graph = GraphGenerate(
+            tts.model.talker, dtype=DTYPES[args.dtype], device=torch.device("cuda", dev),
+            max_seq_len=args.max_seq_len, capture=True,
+            sub_sampling=dict(do_sample=gen_kwargs["subtalker_dosample"], top_k=gen_kwargs["subtalker_top_k"],
+                              top_p=gen_kwargs["subtalker_top_p"],
+                              temperature=gen_kwargs["subtalker_temperature"]))
+        tts.model.talker.generate = graph
+    torch.cuda.synchronize()
+    setup_s = time.perf_counter() - t0
+    streamer = Streamer(tts, args.first_chunk_frames, args.chunk_frames, args.left_context,
+                        hook_forward=args.loop == "hf")
+    if graph is not None:
+        graph.on_frame = streamer.on_frame
+    print(f"graph capture / compile set-up {setup_s:.1f} s", flush=True)
+
+    warm = []
+    for w in range(args.warmup):
+        r = synthesize(tts, streamer, WARMUP, args.speaker, "", SEED)
+        r.pop("wav")
+        r.pop("sr")
+        warm.append(r)
+        print(f"warm-up {w + 1}: first audio {r['first_audio_ms']} ms, full {r['full_ms']} ms, "
+              f"rtf {r['rtf']}", flush=True)
 
     results = {}
     for cond, instruct in CONDITIONS.items():
@@ -291,8 +351,6 @@ def main() -> int:
         results[cond] = {"instruct": instruct, "summary": summarize(rows), "sentences": rows}
 
     sampler.stop()
-    cold.pop("wav")
-    cold.pop("sr")
     out = {
         "run_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "job": os.environ.get("GPUQ_JOB_NAME"),
@@ -301,6 +359,12 @@ def main() -> int:
         "talker_dtype": str(tts.model.talker.dtype),
         "speech_tokenizer_dtype": str(tts.model.speech_tokenizer.model.dtype),
         "attn_implementation": args.attn,
+        "loop": args.loop,
+        "compile": args.compile,
+        "max_seq_len": args.max_seq_len if args.loop == "graph" else None,
+        "tts_model_size": model_size,
+        "instruction_note": ("qwen-tts generate_custom_voice drops the instruction for 0b6; "
+                             "this run fed it through model.generate") if model_size == "0b6" else None,
         "model": os.path.basename(args.model.rstrip("/")),
         "speaker": args.speaker,
         "language": "English",
@@ -311,7 +375,8 @@ def main() -> int:
                      "cuda": torch.version.cuda, "transformers": transformers.__version__,
                      "qwen_tts": getattr(qwen_tts, "__version__", "0.1.1 (pinned in the image)")},
         "load_s": round(load_s, 2),
-        "cold_first_sentence": cold,
+        "setup_s": round(setup_s, 2),
+        "warmup_sentences": warm,
         "peak_vram_mib": {
             "torch_max_allocated": round(torch.cuda.max_memory_allocated() / 2**20),
             "torch_max_reserved": round(torch.cuda.max_memory_reserved() / 2**20),
@@ -322,7 +387,9 @@ def main() -> int:
     }
     with open(os.path.join(args.out, "results.json"), "w") as f:
         json.dump(out, f, indent=1)
-    print(json.dumps({k: out[k] for k in ("gpu", "precision", "load_s", "peak_vram_mib")}), flush=True)
+    print(json.dumps({k: out[k] for k in ("gpu", "precision", "tts_model_size", "loop", "compile",
+                                          "attn_implementation", "load_s", "setup_s", "peak_vram_mib")}),
+          flush=True)
     for cond, res in results.items():
         print(cond, json.dumps(res["summary"]), flush=True)
     return 0
