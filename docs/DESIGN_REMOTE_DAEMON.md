@@ -1985,6 +1985,150 @@ state done).**
   `Multimedia/jaidyn-assets/unreviewed/speak-tts-bench-qwen3tts-speed-20261203a/attempt-1/<variant>/`
   (A to E) and `…-20261203b/attempt-1/<variant>/` (F, G).
 
+**Measured: Qwen3-TTS soft voice and weak emotion (2026-12-04, gpuq jobs
+`speak-tts-probe-qwen3tts-20261204a-tensor` and `…b-tensor`, client `jaidyn`,
+both state done, exit 0).**
+- What prompted it: on a call on 2026-12-04 Frank heard the variant F clips of
+  sentence 7 ("The short answer is yes…", speaker `Aiden`) through `play_clip`.
+  He found the voice soft, not as crisp and loud as the Kokoro voice, and
+  heard almost no difference between neutral, warm and amused.
+- Where it ran: tensor's RTX 5090, not the 3060. patrick could not start a GPU
+  container that day: an apt upgrade at 06:33 moved the NVIDIA userspace to
+  580.196.07 while the loaded kernel module stayed 580.178.04 (`nvidia-smi`:
+  "Driver/library version mismatch", `/var/run/reboot-required` present). The
+  probe measures the voice, not speed, so the GPU model does not matter. The
+  same two jobs pinned to patrick (`…20261204a` and `…20261204b`) were
+  submitted first and were still queued when this was written.
+- How it ran: `bench/qwen3tts_voice_probe.py`, image
+  `registry.home.arpa:5000/speak/qwen3tts-bench:probe-20261204`
+  (`sha256:d842d646…`), same settings as variant F (bf16, SDPA, CUDA-graph
+  loop, 4-frame chunks). One sentence (sentence 7), 2 to 4 seeds per
+  condition, 186 clips on the CustomVoice model and 32 on VoiceDesign.
+  Measured afterwards on the Mac with `bench/qwen3tts_probe_analyze.py`:
+  loudness (LUFS, ffmpeg `ebur128`), brightness (`hf_lf_db`: energy above
+  4 kHz against energy below 1 kHz), harmonics-to-noise ratio, pitch, and the
+  daemon's own mood model (arousal, valence) and speaker model on the CPU.
+  Raw results, per-clip metrics and the tables:
+  `bench/results-qwen3tts-fix-20261204/{custom,design}/`.
+- The 1.7B VoiceDesign model (`Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`, revision
+  `5ecdb67`, Apache-2.0) was not in the NAS archive. It was downloaded from
+  Hugging Face, checked against the Hub's sha256, and archived in
+  `comfyui-archive/audio_tts/Qwen3-TTS-12Hz-1.7B-VoiceDesign/` (13 files,
+  `MANIFEST.md5`, `SOURCE.txt`). The gpuq input set is
+  `jaidyn-inputs/speak-qwen3tts-voicedesign-5ecdb67`.
+- The Kokoro reference: `bench/kokoro_reference_clip.py` makes sentence 7 the
+  way the daemon does (`KPipeline`, Lester's blend `bm_fable` 0.6 + `bm_lewis`
+  0.4, speed 1.15), on the Mac's CPU instead of CUDA.
+- The daemon's path: Kokoro's output and a `play_clip` clip both go through
+  `speak_telegram.to_call_pcm` (speak_telegram.py:366) and nothing else:
+  resample to 48 kHz, clip to ±1, 16-bit stereo. There is no gain and no
+  normalisation for either, so the clip path skips nothing.
+
+  **Problem 1: soft, not crisp.**
+
+  | Clip (sentence 7) | Loudness | Peak | Above 4 kHz vs below 1 kHz | Harmonics-to-noise |
+  |---|---|---|---|---|
+  | Kokoro, Lester | −26.7 LUFS | −6.6 dBFS | −12.4 dB | 8.2 dB |
+  | Kokoro, Angie (`af_sarah`) | −23.9 LUFS | −4.6 dBFS | −13.4 dB | 11.4 dB |
+  | Qwen `Aiden`, variant F neutral (the clip heard) | −20.5 LUFS | −1.6 dBFS | −18.9 dB | 12.0 dB |
+  | Qwen `Aiden`, variant A neutral | −19.9 LUFS | −2.3 dBFS | −18.9 dB | 12.1 dB |
+
+  - Level is not the cause. The Qwen clip is 6 LU louder than Lester's Kokoro
+    voice, not quieter.
+  - Timbre is the cause. Band by band, `Aiden` carries 8 to 9 dB more energy
+    than Lester's Kokoro below 1 kHz and the same energy above 3 kHz (within
+    2 dB). Relative to its own level the voice has 6.5 dB less high-frequency
+    energy, which is what "not crisp" describes. The "not as loud" impression
+    is not explained by the signal the daemon sends; whether the phone's
+    speaker or Telegram's codec turns the extra low end into a quieter result
+    was not measured.
+  - It is not breathy: its harmonics-to-noise ratio is higher than Kokoro's.
+  - It is the preset speaker, not the pipeline. One pass or 4-frame chunks
+    decode the same frames to the same brightness (−19.15 dB both). fp32
+    against bf16 (the 2026-12-02 clips): −18.4 against −18.9 dB. Talker
+    temperature 0.9, 0.7, 0.5, 0.3, top-p 0.8, and the code predictor at
+    temperature 0.5 or greedy: −18.8 to −21.0 dB, inside the spread between
+    seeds (about ±1.5 dB). Variant A matches variant F.
+  - `Aiden` is the darkest of the nine preset speakers (two seeds each):
+    `aiden` −19.2, `ono_anna` −17.8, `ryan` −16.0, `dylan` −15.4, `eric`
+    −14.6, `serena` −13.1, `vivian` −11.9, `sohee` −8.8, `uncle_fu` −6.3 dB.
+    `Ryan`, the other English-native speaker, is 3 to 4 dB brighter and comes
+    out quieter (−25.6 LUFS against −19.1).
+  - An instruction does not fix it. "Speak loudly and clearly, with crisp
+    articulation and a bright, energetic voice." gives `Aiden` −19.1 dB
+    against −19.9 dB with no instruction, inside the seed spread.
+  - What does fix the measurement: one fixed filter per voice.
+    `bench/tts_clip_match.py` gives the clip Kokoro's long-term spectrum (cut
+    only, about −10 dB at 200 to 400 Hz falling to −2 dB above 3 kHz) and then
+    one gain. The `Aiden` clip then measures −12.7 dB against Kokoro's −12.4,
+    and at −23 LUFS (3.7 LU louder than Lester's Kokoro) peaks at −3.0 dBFS.
+    A VoiceDesign voice described as "clear, bright, crisp" measures −13.7 dB
+    with no filter.
+
+  **Problem 2: the instruction barely changes the delivery.**
+  - The instruction is passed correctly and the graph loop does not drop it.
+    The bench builds it exactly as qwen-tts's `generate_custom_voice` does
+    (`<|im_start|>user\n{instruct}<|im_end|>\n`, embedded and put in front of
+    the text). The talker's prefill grows by the instruction's tokens on the
+    graph loop (32 tokens with none, 47 with the bench's warm, 55 with the
+    bench's amused). With greedy decoding, the frames with and without the
+    instruction differ from frame 1 on both loops. On the GPU in bf16 the two
+    loops' greedy frames also differ from each other from frame 2 or 3, with
+    or without an instruction (they are identical on the CPU in fp32, the
+    2026-12-03 parity check), so the paths were compared on the measurements
+    below instead.
+  - The model card's CustomVoice examples are short and strong: "Very happy."
+    and 用特别愤怒的语气说 ("say it in a very angry tone"). The bench's two
+    were mild: "warm, friendly and reassuring" and "dry amusement".
+  - Mood-model arousal (0 to 1; mean ± spread over 4 seeds) and median pitch:
+
+    | Instruction | `Aiden`, graph loop | `Aiden`, qwen-tts loop | `Ryan`, graph loop |
+    |---|---|---|---|
+    | none | 0.49 ± 0.03, 149 Hz | 0.46 ± 0.03, 129 Hz | 0.46 ± 0.08, 133 Hz |
+    | bench warm | 0.51 ± 0.04, 135 Hz | 0.47 ± 0.05, 141 Hz | 0.48 ± 0.06, 135 Hz |
+    | bench amused | 0.42 ± 0.03, 132 Hz | 0.44 ± 0.02, 132 Hz | 0.51 ± 0.05, 141 Hz |
+    | "Very happy." | 0.55 ± 0.03, 160 Hz | 0.48 ± 0.02, 142 Hz | 0.66 ± 0.07, 198 Hz |
+    | "Speak in a very angry tone." | 0.52 ± 0.03, 148 Hz | 0.52 ± 0.07, 148 Hz | 0.74 ± 0.03, 195 Hz |
+    | "Very sad." | 0.35 ± 0.08, 126 Hz | not run | 0.26 ± 0.05, 118 Hz |
+    | very fast, excited, high pitch | 0.64 ± 0.03, 185 Hz | not run | 0.77 ± 0.05, 245 Hz |
+    | very slow, low, serious | 0.46 ± 0.05, 144 Hz | not run | 0.26 ± 0.09, 120 Hz |
+
+  - Three causes, in order of size. First, the bench's mild instructions do
+    almost nothing on either speaker: warm and amused sit inside the spread
+    between two seeds of the same instruction. Second, `Aiden` follows
+    instructions weakly: only the extremes (sad, excited) move it, where
+    `Ryan` moves three to five spreads on happy, angry, sad, excited and
+    serious. Third, sentence 7 is neutral in content.
+  - Variant A's loop and variant F's loop give the same small effects on
+    `Aiden`, so the CUDA-graph path loses nothing.
+  - The instructions in Chinese do the same as in English ("very happy": 0.52
+    against 0.55 on `Aiden`, 0.63 against 0.66 on `Ryan`).
+  - What the model renders is energy: pitch, pace and arousal. Valence (the
+    pleasant-to-unpleasant score) stays at 0.44 to 0.56 for every instruction
+    except `Ryan` with the laughing instruction (0.64 ± 0.12) and with "Very
+    happy." (0.52 ± 0.13). Warm and amused, as distinct from neutral, did not
+    show on any voice.
+  - Strong instructions change the length: `Ryan` takes 5.6 to 7.8 s for most
+    of them and 10.6 ± 3.0 s with the laughing instruction (7.2 s neutral).
+    Whisper transcribes all 17 call clips word for word.
+  - VoiceDesign (one British voice description with the emotion appended)
+    follows about as well as `Ryan`: arousal 0.61 neutral, 0.71 angry, 0.76
+    excited, 0.41 serious (pitch 90 Hz against 160 Hz). But it does not hold
+    one voice. The speaker-model cosine between two seeds of the same
+    description is 0.79 to 0.91, against 0.94 to 0.99 for a preset speaker,
+    and its neutral pitch spreads ±54 Hz between seeds. The other variants
+    take no instruction (0.6B CustomVoice, Base).
+- Nobody has listened to these clips; every statement above is a measurement.
+- Call clips (24 kHz, 16-bit mono, sentence 7, 5.2 to 13.9 s), made by
+  `bench/qwen3tts_fix_clips.py` into
+  `bench/results-qwen3tts-fix-20261204/call-clips/` (the WAVs are gitignored;
+  `clips.json` and `levels.json` beside them record the source take,
+  instruction, seed and levels of each). The P2 clips are the model's output
+  untouched, the typical seed of each condition. Every probe WAV is under
+  `Multimedia/jaidyn-assets/unreviewed/speak-tts-probe-qwen3tts-20261204a-tensor/attempt-1/custom/`
+  and `…b-tensor/attempt-1/design/`.
+- None of this is wired into the daemon.
+
 **Decision: the mood tag format.**
 - The model writes `[mood: amused]` at the start of a sentence. That mood holds
   for the following sentences until the next tag.

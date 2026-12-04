@@ -1,0 +1,145 @@
+{
+ "P2-ryan-1-neutral": {
+  "source": "instruct_ryan__none_s1241.wav",
+  "instruct": "",
+  "seed": 1241,
+  "lufs": -25.7,
+  "hf_lf_db": -16.8,
+  "f0_median_hz": 139.5,
+  "speech_s": 6.92,
+  "arousal": 0.477,
+  "valence": 0.495
+ },
+ "P2-ryan-2-bench-warm": {
+  "source": "instruct_ryan__bench_warm_s1243.wav",
+  "instruct": "Speak in a warm, friendly and reassuring tone.",
+  "seed": 1243,
+  "lufs": -23.9,
+  "hf_lf_db": -15.5,
+  "f0_median_hz": 157.9,
+  "speech_s": 6.66,
+  "arousal": 0.517,
+  "valence": 0.501
+ },
+ "P2-ryan-3-very-happy": {
+  "source": "instruct_ryan__card_happy_s1242.wav",
+  "instruct": "Very happy.",
+  "seed": 1242,
+  "lufs": -25.7,
+  "hf_lf_db": -18.5,
+  "f0_median_hz": 210.5,
+  "speech_s": 11.42,
+  "arousal": 0.707,
+  "valence": 0.701
+ },
+ "P2-ryan-4-very-angry": {
+  "source": "instruct_ryan__card_angry_s1241.wav",
+  "instruct": "Speak in a very angry tone.",
+  "seed": 1241,
+  "lufs": -25.3,
+  "hf_lf_db": -15.0,
+  "f0_median_hz": 204.3,
+  "speech_s": 5.76,
+  "arousal": 0.762,
+  "valence": 0.356
+ },
+ "P2-ryan-5-very-sad": {
+  "source": "instruct_ryan__card_sad_s1241.wav",
+  "instruct": "Very sad.",
+  "seed": 1241,
+  "lufs": -23.3,
+  "hf_lf_db": -16.6,
+  "f0_median_hz": 110.1,
+  "speech_s": 6.74,
+  "arousal": 0.251,
+  "valence": 0.386
+ },
+ "P2-ryan-6-strong-amused": {
+  "source": "instruct_ryan__strong_amused_s1243.wav",
+  "instruct": "Speak in a very amused tone, laughing as you talk, as if you can barely hold back your laughter.",
+  "seed": 1243,
+  "lufs": -25.6,
+  "hf_lf_db": -21.8,
+  "f0_median_hz": 160.0,
+  "speech_s": 13.78,
+  "arousal": 0.627,
+  "valence": 0.731
+ },
+ "P2-ryan-7-strong-serious": {
+  "source": "instruct_ryan__strong_serious_s1240.wav",
+  "instruct": "Speak very slowly, in a low, deep, serious voice.",
+  "seed": 1240,
+  "lufs": -22.0,
+  "hf_lf_db": -15.6,
+  "f0_median_hz": 119.4,
+  "speech_s": 7.5,
+  "arousal": 0.268,
+  "valence": 0.386
+ },
+ "P2-aiden-1-neutral": {
+  "source": "instruct_aiden__none_s1242.wav",
+  "instruct": "",
+  "seed": 1242,
+  "lufs": -19.1,
+  "hf_lf_db": -21.1,
+  "f0_median_hz": 136.4,
+  "speech_s": 6.18,
+  "arousal": 0.468,
+  "valence": 0.537
+ },
+ "P2-aiden-2-strong-excited": {
+  "source": "instruct_aiden__strong_excited_s1243.wav",
+  "instruct": "Speak very fast and very excitedly, at a high pitch, almost shouting.",
+  "seed": 1243,
+  "lufs": -18.3,
+  "hf_lf_db": -17.5,
+  "f0_median_hz": 208.7,
+  "speech_s": 5.1,
+  "arousal": 0.648,
+  "valence": 0.505
+ },
+ "P2-aiden-3-very-sad": {
+  "source": "instruct_aiden__card_sad_s1243.wav",
+  "instruct": "Very sad.",
+  "seed": 1243,
+  "lufs": -21.8,
+  "hf_lf_db": -19.8,
+  "f0_median_hz": 120.0,
+  "speech_s": 6.68,
+  "arousal": 0.328,
+  "valence": 0.442
+ },
+ "P2-design-1-neutral": {
+  "source": "design__none_s1241.wav",
+  "instruct": "A British man in his forties with a clear, bright, crisp baritone voice, close to the microphone, speaking at a brisk pace.",
+  "seed": 1241,
+  "lufs": -21.5,
+  "hf_lf_db": -13.1,
+  "f0_median_hz": 179.1,
+  "speech_s": 6.3,
+  "arousal": 0.658,
+  "valence": 0.507
+ },
+ "P2-design-2-angry": {
+  "source": "design__angry_s1240.wav",
+  "instruct": "A British man in his forties with a clear, bright, crisp baritone voice, close to the microphone, speaking at a brisk pace. He speaks in a very angry tone.",
+  "seed": 1240,
+  "lufs": -21.5,
+  "hf_lf_db": -13.8,
+  "f0_median_hz": 186.0,
+  "speech_s": 6.64,
+  "arousal": 0.703,
+  "valence": 0.508
+ },
+ "P2-design-3-serious": {
+  "source": "design__serious_s1243.wav",
+  "instruct": "A British man in his forties with a clear, bright, crisp baritone voice, close to the microphone, speaking at a brisk pace. He speaks very slowly, in a low, deep, serious voice.",
+  "seed": 1243,
+  "lufs": -20.5,
+  "hf_lf_db": -18.8,
+  "f0_median_hz": 91.8,
+  "speech_s": 7.6,
+  "arousal": 0.434,
+  "valence": 0.52
+ }
+}
