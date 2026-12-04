@@ -59,6 +59,7 @@ import logging
 import os
 import secrets
 import socket
+import struct
 import sys
 import threading
 import time
@@ -253,12 +254,14 @@ def _request(op: str, fields: dict, budget: float, payload: bytes = b"") -> dict
     if not reply.get("ok"):
         message = reply.get("error") or f"speak daemon reported an error without a message: {reply!r}"
         kind = reply.get("kind")
-        if (op in proto.PERSONA_OPS or op == proto.OP_PLAY_CLIP) and message == f"unknown op {op!r}":
-            # A daemon older than this client does not know the op (persona ops: protocol 4).
+        if ((op in proto.PERSONA_OPS or op in proto.CLIP_OPS) and message == f"unknown op {op!r}") or (
+                op == proto.OP_PLAY_SET and message.startswith(f"{op!r} carries no payload")):
+            # A daemon older than this client does not know the op (persona ops: protocol 4; a daemon
+            # before play_set refuses its payload before it reads the op).
             message = (f"protocol mismatch: speak daemon at {addr} does not know {op!r}, so it is older than "
                        f"this client's protocol {proto.PROTOCOL_VERSION}; deploy the daemon, or use the client "
                        "that matches it (git pull) and reconnect /mcp")
-        elif op in proto.VOICED_OPS and not started and kind == proto.KIND_VALUE and proto.REPLY_PERSONA in reply:
+        elif proto.is_voiced(op, fields) and not started and kind == proto.KIND_VALUE and proto.REPLY_PERSONA in reply:
             # Refused before the lock: this session had not seen its current persona.
             message = (f"{_persona_line(reply)}Nothing was spoken (or dialed). Rewrite your words as "
                        f"{reply[proto.REPLY_PERSONA]['name']} and send again.")
@@ -459,20 +462,20 @@ def _enrol_voice_sync(text: str) -> str:
     return _enrol_voice_result(reply)
 
 
-def _read_clip(path: str) -> bytes:
+def _read_clip(path: str, tool: str) -> bytes:
     """The WAV file at `path` (absolute or starting with ~, on this computer), checked only for
     being a non-empty file within proto.MAX_CLIP_BYTES: the daemon decodes it and says what is wrong."""
     full = os.path.expanduser(path)
     if not os.path.isabs(full):
-        raise ValueError(f"play_clip: {path!r} is relative; give an absolute path or one starting with ~")
+        raise ValueError(f"{tool}: {path!r} is relative; give an absolute path or one starting with ~")
     if not os.path.isfile(full):
-        raise ValueError(f"play_clip: {full!r} is not a file on this computer")
+        raise ValueError(f"{tool}: {full!r} is not a file on this computer")
     with open(full, "rb") as f:
         data = f.read(proto.MAX_CLIP_BYTES + 1)
     if not data:
-        raise ValueError(f"play_clip: {full!r} is empty")
+        raise ValueError(f"{tool}: {full!r} is empty")
     if len(data) > proto.MAX_CLIP_BYTES:
-        raise ValueError(f"play_clip: {full!r} is over the {proto.MAX_CLIP_BYTES}-byte limit")
+        raise ValueError(f"{tool}: {full!r} is over the {proto.MAX_CLIP_BYTES}-byte limit")
     return data
 
 
@@ -487,13 +490,145 @@ def _play_clip_result(reply: dict) -> str:
 
 
 def _play_clip_sync(path: str, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> str:
-    data = _read_clip(path)
+    data = _read_clip(path, "play_clip")
     budget = 60.0 + proto.MAX_CLIP_SECONDS + _listen_budget(max_seconds, start_timeout_seconds) + _announce_budget()
     reply = _request(proto.OP_PLAY_CLIP,
                      {**_listen_fields(max_seconds, silence_seconds, start_timeout_seconds),
                       "expect_generation": _current_generation()},
                      budget, data)
     return _play_clip_result(reply)
+
+
+_WAV_BITS = {1: (8, 16, 24, 32), 3: (32, 64)}   # what decode_clip (scipy's wavfile) reads, by format
+_WAV_EXTENSIBLE = 0xFFFE
+
+
+def _check_wav(data: bytes, full: str) -> None:
+    """A light read of the WAV header (stdlib only), so a set with a bad file fails before any
+    of it plays: RIFF/WAVE, a fmt chunk of PCM, float or extensible format, mono or stereo,
+    proto.CLIP_MIN_RATE..CLIP_MAX_RATE, a data chunk inside the file of at most
+    proto.MAX_CLIP_SECONDS. The daemon still decodes each file and refuses what it cannot play
+    (sample values, such as non-finite floats, are not read here)."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError(f"{full!r} is not a WAV file (no RIFF/WAVE header)")
+    fmt, pos = None, 12
+    while pos + 8 <= len(data):
+        chunk, size = data[pos:pos + 4], struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        body = pos + 8
+        if chunk == b"fmt ":
+            if size < 16 or body + 16 > len(data):
+                raise ValueError(f"{full!r} has a short fmt chunk")
+            fmt = list(struct.unpack("<HHIIHH", data[body:body + 16]))
+            if fmt[0] == _WAV_EXTENSIBLE:   # the real format is the subformat GUID's first two bytes
+                if size < 40 or body + 26 > len(data):
+                    raise ValueError(f"{full!r} is WAVE_FORMAT_EXTENSIBLE with a short fmt chunk")
+                fmt[0] = struct.unpack("<H", data[body + 24:body + 26])[0]
+        elif chunk == b"data":
+            if fmt is None:
+                raise ValueError(f"{full!r} has its data chunk before its fmt chunk")
+            audio_format, channels, rate, _byte_rate, block_align, bits = fmt
+            if audio_format not in _WAV_BITS:
+                raise ValueError(f"{full!r} is WAV format {audio_format}; it must be PCM or float")
+            if bits not in _WAV_BITS[audio_format]:
+                raise ValueError(f"{full!r} is {bits}-bit {'PCM' if audio_format == 1 else 'float'}; it must be "
+                                 f"{'/'.join(map(str, _WAV_BITS[audio_format]))}-bit")
+            if channels not in (1, 2):
+                raise ValueError(f"{full!r} has {channels} channels; it must be mono or stereo")
+            if not proto.CLIP_MIN_RATE <= rate <= proto.CLIP_MAX_RATE:
+                raise ValueError(f"{full!r} is {rate} Hz; it must be {proto.CLIP_MIN_RATE} to "
+                                 f"{proto.CLIP_MAX_RATE} Hz")
+            if body + size > len(data):
+                raise ValueError(f"{full!r} is truncated (its data chunk runs past the end of the file)")
+            if block_align == 0 or size == 0:
+                raise ValueError(f"{full!r} has no samples")
+            seconds = size / block_align / rate
+            if seconds > proto.MAX_CLIP_SECONDS:
+                raise ValueError(f"{full!r} is {seconds:.1f}s; the limit is {proto.MAX_CLIP_SECONDS:g}s")
+            return
+        pos = body + size + (size & 1)   # chunks are word-aligned
+    raise ValueError(f"{full!r} has no data chunk")
+
+
+def _check_clip(data: bytes, path: str, k: int) -> None:
+    """_check_wav for set item k, its error naming the item."""
+    try:
+        _check_wav(data, os.path.expanduser(path))
+    except ValueError as e:
+        raise ValueError(f"play_clips: clip {k}: {e}") from e
+
+
+def _read_set(clips: list) -> list[tuple[str, str | None]]:
+    """play_clips' items -> [(path, intro or None)], every file read and its header checked before
+    anything is sent, so a bad item fails the set before any of it plays. Only one file's bytes are
+    held at a time: _play_clips_sync reads each again right before its request."""
+    if not isinstance(clips, list) or not clips:
+        raise ValueError("play_clips: give a non-empty list of clips, each {\"path\": ..., \"intro\": ...}")
+    if len(clips) > proto.MAX_SET_CLIPS:
+        raise ValueError(f"play_clips: {len(clips)} clips; one call plays at most {proto.MAX_SET_CLIPS}")
+    items = []
+    for k, item in enumerate(clips, 1):
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or set(item) - {"path", "intro"}:
+            raise ValueError(f"play_clips: clip {k} must be {{\"path\": <WAV path>, \"intro\": <optional text>}}, "
+                             f"got {item!r}")
+        intro = item.get("intro")
+        if intro is not None and (not isinstance(intro, str) or not intro.strip()):
+            raise ValueError(f"play_clips: clip {k}'s intro must be text to say, or left out; got {intro!r}")
+        _check_clip(_read_clip(item["path"], f"play_clips: clip {k}"), item["path"], k)
+        items.append((item["path"], intro))
+    return items
+
+
+def _held_line(held: float) -> str:
+    """The set's holds so far, as converse reports one."""
+    return f"[held {held:.0f}s, then resumed]\n" if held > 0 else ""
+
+
+def _not_played(first: int, n: int) -> str:
+    """Which clips of the set did not play, from clip `first` on."""
+    if first > n:
+        return "no clip was left"
+    if first == n:
+        return f"clip {n} was not played"
+    return f"clips {first} to {n} were not played"
+
+
+def _play_clips_sync(clips: list, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> str:
+    """One play_set request per clip, in order (each under proto.MAX_CLIP_BYTES); only the last one
+    listens. The floor keeps the set together. Stops at the first item he interrupts, whose intro's
+    hold expires, or that fails; the result or error says how far the set got."""
+    items = _read_set(clips)
+    n = len(items)
+    lead, held, total = "", 0.0, 0.0
+    for k, (path, intro) in enumerate(items, 1):
+        data = _read_clip(path, f"play_clips: clip {k}")
+        _check_clip(data, path, k)   # the file may have changed since _read_set
+        budget = (60.0 + proto.SET_GAP_SECONDS + proto.MAX_CLIP_SECONDS + (_speak_budget(intro) if intro else 0.0)
+                  + _listen_budget(max_seconds, start_timeout_seconds) + _announce_budget())
+        fields = {"intro": intro, "final": k == n, **_listen_fields(max_seconds, silence_seconds, start_timeout_seconds),
+                  "expect_generation": _current_generation()}
+        try:
+            reply = _request(proto.OP_PLAY_SET, fields, budget, data)
+        except (TimeoutError, ValueError, RuntimeError) as e:
+            if k == n and isinstance(e, TimeoutError):
+                done = f"all {n} clips played"
+            elif "Nothing was spoken (or dialed)" in str(e):   # a persona refusal, before the lock
+                done = f"{k - 1} of {n} clips played, then clip {k} was refused; resend from clip {k}"
+            else:   # the clip may have played before the failure (a call drop during the listen, say)
+                done = f"clips 1 to {k - 1} played, then clip {k} failed (it may have played)" if k > 1 else (
+                    f"clip 1 of {n} failed (it may have played)")
+            raise type(e)(f"{lead}{_held_line(held)}[play_clips: {done}]\n{e}") from e
+        lead += _lead(reply)
+        if proto.REPLY_INTERRUPTION in reply:   # the intro was cut ("let me interrupt") or its hold expired
+            return (f"{lead}{_held_line(held)}[play_clips: stopped in the intro to clip {k} of {n}; {_not_played(k, n)}]\n"
+                    f"{_interruption_result(reply)}")
+        held += reply[proto.REPLY_HELD_SECONDS]
+        total += reply["clip_seconds"]
+        if reply["interrupted"]:
+            heard = reply["text"] if "text" in reply else (
+                "[he said nothing after interrupting; the call is up: listen() to hear him]")
+            return (f"{lead}{_held_line(held)}[interrupted by the owner after {reply['played_seconds']:.1f}s of clip {k} of {n} "
+                    f"({reply['clip_seconds']:.1f}s); {_not_played(k + 1, n)}; he has the turn]\n{heard}{AUDIO_NOTE}")
+    return f"{lead}{_held_line(held)}[played all {n} clips, {total:.1f}s of clips]\n{reply['text']}{AUDIO_NOTE}"
 
 
 def _hang_up_sync() -> str:
@@ -684,7 +819,7 @@ async def _run(fn, *args):
 
 
 _QUEUE_NOTE = """
-    Status: speak/listen/converse/play_clip/call/hang_up are serialized through one
+    Status: speak/listen/converse/play_clip/play_clips/call/hang_up are serialized through one
     lock in the speak daemon, shared by every Claude Code session on every
     computer -- there is only one Telegram call. If another tool call is in
     progress anywhere, this one queues and waits; it is never rejected. Use
@@ -864,7 +999,8 @@ async def converse(text: str, max_seconds: float = proto.LISTEN_MAX_SECONDS,
     or float, mono or stereo (mixed down), 8 to 48 kHz, up to 120 s and 16 MiB. A bad file
     raises ValueError before anything plays. Nothing is said before or after the clip:
     say what he is about to hear with converse() first, and ask your question in the
-    clip's reply turn or the next converse().
+    clip's reply turn or the next converse(). To play SEVERAL clips (a set of samples),
+    use play_clips(): it plays them all without stopping and listens once at the end.
 
     Takes listen's parameters and returns as converse does: "[played the <n>s clip]",
     then his words. TimeoutError if nobody speaks within `start_timeout_seconds`; the call
@@ -878,6 +1014,46 @@ async def play_clip(path: str, max_seconds: float = proto.LISTEN_MAX_SECONDS,
                     silence_seconds: float = proto.LISTEN_SILENCE_SECONDS,
                     start_timeout_seconds: float = proto.LISTEN_START_TIMEOUT_SECONDS) -> str:
     return await _run(_play_clip_sync, path, max_seconds, silence_seconds, start_timeout_seconds)
+
+
+@mcp.tool()
+@_doc(f"""Play a set of recorded WAV clips over the connected Telegram call without stopping, each after an optional short spoken intro, then listen once. Returns the owner's words.
+
+    Use it to let the owner hear several samples in a row (TTS voices, emotions): he does
+    not have to answer between clips (DECISION Frank, 2026-12-04). `clips` is the set in
+    playing order, 1 to {proto.MAX_SET_CLIPS} items, each {{"path": "<WAV file>", "intro": "<optional text>"}}.
+    `path` is as play_clip's: a WAV file on this computer (absolute, or starting with ~),
+    PCM or float, mono or stereo, {proto.CLIP_MIN_RATE // 1000} to {proto.CLIP_MAX_RATE // 1000} kHz,
+    up to {proto.MAX_CLIP_SECONDS:g} s and {proto.MAX_CLIP_BYTES >> 20} MiB each (each clip goes in
+    its own request, so the set's total size is only the item count times that). `intro`, when given, is spoken in
+    your persona's voice right before its clip, for example "Number three: Ryan, sarcastic."
+    Keep intros to a few words; leave it out to go straight from one clip to the next. Each
+    clip starts after {proto.SET_GAP_SECONDS:g} s of silence. Every file is read and its header
+    checked before anything plays: a bad one raises ValueError and nothing plays.
+
+    After the last clip: the ear-open beep and the listen, with listen's parameters, as
+    converse. Returns "[played all <n> clips, <s>s of clips]" then his words.
+    TimeoutError if nobody speaks within `start_timeout_seconds` (the call is still up:
+    listen() again).
+
+    He can stop the set: "let me interrupt" during a clip cuts it, the rest of the set is
+    not played, and he has the turn: "[interrupted by the owner after <n>s of clip <k> of
+    <m> (<s>s); clips <k+1> to <m> were not played; he has the turn]" and his words. During
+    an intro, "hold on" and "let me interrupt" work as in converse (see Hold below); a cut
+    intro gives "[play_clips: stopped in the intro to clip <k> of <m>; ...]" then the
+    converse-style interrupted or hold-expired result. A failure part way raises with
+    "[play_clips: clips 1 to <j> played, then clip <k> failed (it may have played)]" first
+    (a persona refusal of clip k's intro: "... clip <k> was refused; resend from clip <k>").
+
+    The set holds the floor from its first clip to its last: no other session speaks in
+    between, and play_clips() keeps the floor afterwards, like converse(). An intro is your
+    persona's words, so a stale persona refuses it as converse is refused (ValueError with
+    the persona line; nothing of that clip was played).
+""" + _SPEAKER_NOTE + _HOLD_NOTE + _QUEUE_NOTE + _CALL_NOTE)
+async def play_clips(clips: list[dict[str, str | None]], max_seconds: float = proto.LISTEN_MAX_SECONDS,
+                     silence_seconds: float = proto.LISTEN_SILENCE_SECONDS,
+                     start_timeout_seconds: float = proto.LISTEN_START_TIMEOUT_SECONDS) -> str:
+    return await _run(_play_clips_sync, clips, max_seconds, silence_seconds, start_timeout_seconds)
 
 
 @mcp.tool()

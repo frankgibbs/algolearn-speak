@@ -7,14 +7,14 @@ client computer needs no numpy, torch or ntgcalls. speak_telegram.py imports its
 outcome and state strings from here, so each one is defined once.
 
 Framing (both directions): a 4-byte big-endian header length, a UTF-8 JSON
-header, then `header["payload_len"]` raw bytes. Only one request carries a payload:
-`play_clip`, whose payload is the WAV file to play (up to MAX_CLIP_BYTES). Every other
+header, then `header["payload_len"]` raw bytes. Only the clip ops (CLIP_OPS: `play_clip`
+and `play_set`) carry a payload: the WAV file to play (up to MAX_CLIP_BYTES). Every other
 request and every reply carries text only, and its payload is empty (up to
-MAX_PAYLOAD_BYTES is framed; the daemon refuses a payload on any op but play_clip).
+MAX_PAYLOAD_BYTES is framed; the daemon refuses a payload on any other op).
 
 One request per TCP connection. Quick ops (`ping`, `status`, `debug`,
 `set_debug`) get one reply. Tool ops (`speak`, `listen`, `converse`, `call`,
-`hang_up`, `enrol_voice`, `play_clip`) wait for the daemon's audio lock and get two: `{"ok": true,
+`hang_up`, `enrol_voice`, `play_clip`, `play_set`) wait for the daemon's audio lock and get two: `{"ok": true,
 "phase": "started"}` the moment the daemon holds the lock, then the final
 reply. A failure is `{"ok": false, "error": "...", "kind": KIND_*}`.
 
@@ -122,11 +122,38 @@ ENROL_START_TIMEOUT_SECONDS = 30.0  # if he starts within this
 # "unknown op" (the client reports that as a protocol mismatch) and closes the connection without a
 # reply on a larger one (the client raises "failed during 'play_clip'").
 OP_PLAY_CLIP = "play_clip"
-MAX_CLIP_SECONDS = 120.0   # the longest clip play_clip plays
+MAX_CLIP_SECONDS = 120.0   # the longest clip play_clip (or one play_set item) plays
+CLIP_MIN_RATE, CLIP_MAX_RATE = 8_000, 48_000   # a clip's sample rate (checked by the client, decoded by the daemon)
+# A set of clips played without stopping (DECISION Frank, 2026-12-04, docs/DESIGN_REMOTE_DAEMON.md section 17):
+# the client's play_clips tool sends one OP_PLAY_SET request per clip, in order, each with that clip's WAV
+# as its payload (so each request stays under MAX_CLIP_BYTES however long the set is). Request
+# {intro, final, max_seconds, silence_seconds, start_timeout_seconds, expect_generation}: `intro` (a
+# string, or null) is spoken in the persona's voice before the clip, as converse speaks; then the clip
+# plays after SET_GAP_SECONDS of silence; only the request with `final` true listens. The floor keeps
+# the set together: each request keeps it, so no other session's op runs between two items. Reply
+# {"clip_seconds", "played_seconds", "interrupted", "held_seconds"}, plus "text" after the final item's
+# listen or after "let me interrupt" (absent when he then said nothing); an intro that was interrupted
+# or whose hold expired carries REPLY_INTERRUPTION as converse's reply does, and its clip did not play.
+# Voiced (a persona refusal before the lock) only when it has an intro: is_voiced(). No version bump:
+# an older client never sends it; an older daemon refuses its payload before reading the op
+# ("'play_set' carries no payload", which the client reports as a protocol mismatch) or, past 1 MiB,
+# closes the connection.
+OP_PLAY_SET = "play_set"
+SET_GAP_SECONDS = 0.6      # silence before each set item's clip: after its intro, or after the previous clip
+MAX_SET_CLIPS = 30         # the most clips one play_clips call plays
+CLIP_OPS = frozenset({OP_PLAY_CLIP, OP_PLAY_SET})   # the ops whose payload is a WAV file
 QUICK_OPS = frozenset({OP_PING, OP_STATUS, OP_DEBUG, OP_SET_DEBUG, OP_MISSED_CALLS}) | PERSONA_OPS
 VERSIONLESS_OPS = frozenset({OP_STATUS, OP_DEBUG, OP_SET_DEBUG, OP_MISSED_CALLS})   # served to a client of any protocol
-LOCKED_OPS = frozenset({OP_SPEAK, OP_LISTEN, OP_CONVERSE, OP_CALL, OP_HANG_UP, OP_ENROL_VOICE, OP_PLAY_CLIP})
+LOCKED_OPS = frozenset({OP_SPEAK, OP_LISTEN, OP_CONVERSE, OP_CALL, OP_HANG_UP, OP_ENROL_VOICE, OP_PLAY_CLIP,
+                        OP_PLAY_SET})
 VOICED_OPS = frozenset({OP_SPEAK, OP_CONVERSE, OP_CALL, OP_ENROL_VOICE})   # refused before the lock on a stale persona_seen
+
+
+def is_voiced(op: str, req: dict) -> bool:
+    """Whether this request speaks the persona's words, so a stale persona_seen refuses it before
+    the lock: the VOICED_OPS, and a play_set item with an intro."""
+    return op in VOICED_OPS or (op == OP_PLAY_SET and req.get("intro") is not None)
+
 PHASE_STARTED = "started"
 
 # error kinds: the client re-raises timeout as TimeoutError (no speech), value as
@@ -254,7 +281,7 @@ def recv_msg(sock: socket.socket, deadline: float | None = None) -> tuple[dict, 
     if not isinstance(header, dict):
         raise ValueError(f"message header is not a JSON object: {header!r}")
     plen = header.get("payload_len", 0)
-    limit = MAX_CLIP_BYTES if header.get("op") == OP_PLAY_CLIP else MAX_PAYLOAD_BYTES
+    limit = MAX_CLIP_BYTES if header.get("op") in CLIP_OPS else MAX_PAYLOAD_BYTES
     if not isinstance(plen, int) or isinstance(plen, bool) or plen < 0 or plen > limit:
         raise ValueError(f"bad payload_len {plen!r} (the limit for this message is {limit} bytes)")
     return header, _recv_exact(sock, plen, deadline) if plen else b""

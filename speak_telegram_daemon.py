@@ -606,7 +606,7 @@ class Session:
 
 
 CLIP_ACCEPT = frozenset({proto.CMD_INTERRUPT})   # play_clip acts on "let me interrupt" only; "hold on" plays on
-CLIP_MIN_RATE, CLIP_MAX_RATE = 8_000, 48_000
+CLIP_MIN_RATE, CLIP_MAX_RATE = proto.CLIP_MIN_RATE, proto.CLIP_MAX_RATE
 
 
 def decode_clip(data: bytes) -> tuple[np.ndarray, int]:
@@ -1253,6 +1253,62 @@ class SpeakService:
             reply["text"] = heard
         return reply
 
+    def play_set_item(self, sess: Session, clip: np.ndarray, rate: int, intro: str | None, final: bool,
+                      max_seconds: float, silence_seconds: float, start_timeout_seconds: float,
+                      client_left: Callable[[], bool]) -> dict:
+        """One item of a set of clips played without stopping (DECISION Frank, 2026-12-04,
+        docs/DESIGN_REMOTE_DAEMON.md section 17): `intro` (or None) spoken as converse speaks it
+        (the persona's voice, "hold on" and "let me interrupt" acted on), then proto.SET_GAP_SECONDS
+        of silence and the clip, watched as play_clip watches it (interrupt only). Only the `final`
+        item listens, as converse does; every item takes the turn and keeps the floor, so no other
+        session's op runs between two items of the set. "let me interrupt" in the intro or the clip
+        gives him the turn: the rest of this item is not played and his words are heard with this
+        request's listen parameters, final or not. An intro whose hold expires ends the call as
+        converse's does; its clip does not play. Reply {"clip_seconds", "played_seconds" (of the clip,
+        without the gap), "interrupted" (during the clip), "held_seconds"}, "text" when he was heard,
+        REPLY_INTERRUPTION when the intro was cut."""
+        self.require_call(sess, "play_set")
+        if intro is not None:
+            intro = self._spoken_text(intro)
+        self._take_turn(sess, "play_set")
+        clip_seconds = len(clip) / rate
+        gap = np.zeros(int(round(proto.SET_GAP_SECONDS * rate)), dtype=np.float32)
+        box: dict = {}
+
+        def round_trip() -> str | None:
+            if intro is not None:
+                box["spoken"] = spoken = self._speak(sess.speaker, intro, client_left)
+                if _was_interrupted(spoken):   # he has the turn (section 15)
+                    return self._listen_after_interrupt(max_seconds, silence_seconds, start_timeout_seconds)
+                if spoken.interruption is not None:
+                    return None   # the hold expired: no clip, no listen; the call is ended below
+            colour = self.personas.persona_of(sess.speaker.project).pulse_colour
+            box["out"] = out = self.link.play_watched(iter([("clip", np.concatenate([gap, clip]))]), rate,
+                                                      self.classify, CLIP_ACCEPT, colour)
+            if out.command == proto.CMD_INTERRUPT:
+                log.info("play_set: interrupted after %.1fs of the %.1fs clip", out.seconds, clip_seconds)
+                return self._listen_after_interrupt(max_seconds, silence_seconds, start_timeout_seconds)
+            if out.command is not None:
+                raise RuntimeError(f"play_set: the watch returned {out.command!r}, which it does not accept")
+            if not final:
+                return None
+            return self._listen(max_seconds, silence_seconds, start_timeout_seconds)
+
+        heard = self._keep_unspoken(box, lambda: self.guard_call(sess, "play_set", round_trip))
+        spoken: Spoken | None = box.get("spoken")
+        out = box.get("out")
+        reply = {"clip_seconds": round(clip_seconds, 2),
+                 "played_seconds": 0.0 if out is None else round(max(0.0, out.seconds - len(gap) / rate), 2),
+                 "interrupted": out is not None and out.command == proto.CMD_INTERRUPT}
+        if spoken is not None and _was_interrupted(spoken):
+            return self._interrupt_reply(spoken, heard, reply)
+        if spoken is not None and spoken.interruption is not None:
+            return self._hold_expired(sess, "play_set", spoken, reply)
+        reply[proto.REPLY_HELD_SECONDS] = 0.0 if spoken is None else round(spoken.held_seconds, 1)
+        if heard is not None:
+            reply["text"] = heard
+        return reply
+
     def enrol_voice(self, sess: Session, text: str, client_left: Callable[[], bool]) -> dict:
         """The owner's voiceprint (docs/DESIGN_REMOTE_DAEMON.md 12.3): `text` (asking him to talk
         alone for about half a minute) is spoken as converse speaks, then one long capture
@@ -1383,6 +1439,13 @@ def _text(req: dict, key: str) -> str:
     return value
 
 
+def _optional_text(req: dict, key: str) -> str | None:
+    value = req.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} must be a string or null, got {value!r}")
+    return value
+
+
 def _flag(req: dict, key: str) -> bool:
     value = req.get(key)
     if not isinstance(value, bool):
@@ -1473,9 +1536,9 @@ class _Handler(socketserver.BaseRequestHandler):
             log.warning("request from %s could not be read: %s", peer, e)
             return
         op = req.get("op")
-        if payload and op != proto.OP_PLAY_CLIP:
+        if payload and op not in proto.CLIP_OPS:
             self._send(peer, _error_reply(ValueError(f"{op!r} carries no payload; only "
-                                                     f"{proto.OP_PLAY_CLIP!r} does ({len(payload)} bytes sent)")))
+                                                     f"{sorted(proto.CLIP_OPS)} do ({len(payload)} bytes sent)")))
             return
         if op not in proto.VERSIONLESS_OPS and (op in proto.QUICK_OPS or op in proto.LOCKED_OPS):
             try:
@@ -1485,7 +1548,7 @@ class _Handler(socketserver.BaseRequestHandler):
                 self._send(peer, _error_reply(e))
                 return
         clip: tuple[np.ndarray, int] | None = None
-        if op == proto.OP_PLAY_CLIP:
+        if op in proto.CLIP_OPS:
             try:   # refused before the lock, as admit refuses: a bad file never waits in the queue
                 clip = decode_clip(payload)
             except ValueError as e:
@@ -1813,8 +1876,8 @@ class SpeakDaemon:
     def admit(self, op: str, req: dict) -> None:
         """Before the lock, for every versioned op: the protocol version; the identity (tool
         ops and persona ops); persona_seen (tool ops); the automatic assignment of a new
-        project to the house persona (owner decision 12); and the refusal of a speak, converse
-        or call whose persona_seen is not the project's current "<id>:<words_revision>"
+        project to the house persona (owner decision 12); and the refusal of a voiced request
+        (proto.is_voiced: speak, converse, call, enrol_voice, a play_set item with an intro) whose persona_seen is not the project's current "<id>:<words_revision>"
         (PersonaRefused: nothing is spoken or dialed). A voice or speed change does not change
         that key, so it refuses nobody (Design 2026-10-22). listen and hang_up carry no words and are never refused
         for it. Raises; the handler sends the error."""
@@ -1824,7 +1887,7 @@ class SpeakDaemon:
         speaker = _speaker(req)
         seen = _persona_seen(req) if op in proto.LOCKED_OPS else None
         self.personas.ensure(speaker.project)
-        if op not in proto.VOICED_OPS:
+        if not proto.is_voiced(op, req):
             return
         current = self.personas.key(speaker.project)
         if seen != current:
@@ -1878,7 +1941,7 @@ class SpeakDaemon:
         (another persona, or its name or personality changed while the op was queued or
         playing). `client_left` says whether
         the request's client has gone away; a hold polls it (speak, converse). `clip` is play_clip's
-        decoded WAV (decode_clip, run by the handler before the lock); None for every other op."""
+        decoded WAV (decode_clip, run by the handler before the lock); None for every op but the CLIP_OPS."""
         svc = self.service
         sess: Session | None = None
         try:
@@ -1897,6 +1960,11 @@ class SpeakDaemon:
                     if clip is None:
                         raise RuntimeError("play_clip reached run_locked without its decoded clip")
                     result = svc.play_clip(sess, *clip, *_listen_args(req))
+                elif op == proto.OP_PLAY_SET:
+                    if clip is None:
+                        raise RuntimeError("play_set reached run_locked without its decoded clip")
+                    result = svc.play_set_item(sess, *clip, _optional_text(req, "intro"), _flag(req, "final"),
+                                               *_listen_args(req), client_left)
                 elif op == proto.OP_ENROL_VOICE:
                     result = svc.enrol_voice(sess, _text(req, "text"), client_left)
                 elif op == proto.OP_CALL:

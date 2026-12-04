@@ -2749,3 +2749,61 @@ the prompt on and off.
   the 55 clips. The 7 words that differ out of 1335 are name and filler
   choices ("Kano" or "Connell", "intertwine" or "entwined", a dropped or
   added "and", "that", "is the", "I'm"); none is a hallucination either way.
+
+## 17. play_clips: a set of clips without stopping (DECISION (Frank, 2026-12-04))
+
+### 17.1 What the owner decided
+
+On the 2026-12-04 call Frank said he should not have to answer between clips:
+"Why do I have to confirm you to play something? You should just be able to
+play it." DECISION (Frank, 2026-12-04): one tool call plays a set of clips in
+a row, each after an optional short spoken intro in the persona's voice, and
+listens once, after the last clip.
+
+### 17.2 Design
+
+- **Client tool `play_clips(clips, max_seconds, silence_seconds,
+  start_timeout_seconds)`** (`speak_server.py`). `clips` is a list of
+  `{"path": <WAV>, "intro": <optional text>}`, 1 to `MAX_SET_CLIPS` (30)
+  items. Before anything is sent, every file is read and its header checked
+  (`_check_wav`, stdlib RIFF parse: PCM of 8/16/24/32 bits or float of 32/64
+  bits, read through an extensible header's subformat; mono or stereo; 8 to
+  48 kHz; data chunk complete; at most `MAX_CLIP_SECONDS`), so a bad file
+  fails the set before any of it plays. Only one clip's bytes are held at a
+  time: each file is read again right before its request. The daemon still decodes each clip
+  (`decode_clip`) and refuses what it cannot play.
+- **One `play_set` request per clip** (`OP_PLAY_SET`, `speak_protocol.py`),
+  sent in order. Each request carries one WAV payload, so each stays under
+  `MAX_CLIP_BYTES` (16 MiB) and the set's total size has no cap. Header fields:
+  `intro` (text or null), `final` (true on the last item only), listen's
+  fields, `expect_generation`.
+- **Daemon `SpeakService.play_set_item`**: takes the turn, speaks the intro
+  through `_speak` (so "hold on" and "let me interrupt" work in it as in
+  `converse`), then plays `SET_GAP_SECONDS` (0.6 s) of silence and the clip in
+  one `play_watched` with `CLIP_ACCEPT` (only "let me interrupt"). A non-final
+  item returns without listening; the final item listens as `converse`.
+  Reply: `clip_seconds`, `played_seconds` (the gap not counted),
+  `interrupted`, held seconds, and `text` when it listened.
+- **Stopping.** "let me interrupt" in a clip cuts it and listens; the client
+  sends no more items and reports which clips were not played. A cut or
+  expired intro returns the `converse`-style interruption; the client stops
+  there too. A failure on item k is raised with "k-1 of n clips played" first.
+- **Persona.** An intro is the persona's words, so a `play_set` request with
+  an intro is voiced (`proto.is_voiced`) and refused before the lock when the
+  session's persona is stale; one without an intro is not voiced, as
+  `play_clip`.
+
+### 17.3 Why no lock lease and no protocol version bump
+
+- **No lease.** The floor already keeps the set together: every item takes
+  the turn (`_take_turn` takes the floor) and none yields it, so between two
+  items of the set only this session's ops get the lock, for
+  `FLOOR_IDLE_SECONDS` (45 s) after each release. The client sends the next
+  item at once, far inside that window. Floor semantics are unchanged.
+- **No version bump.** `PROTOCOL_VERSION` must match exactly, so a bump would
+  break every running client. `play_set` is a new op instead. An older daemon
+  checks the payload before the op, so it refuses a `play_set` request with
+  "'play_set' carries no payload; only 'play_clip' does", which the client
+  reports as a protocol mismatch; past 1 MiB it closes the connection, which
+  the client reports as "failed during 'play_set'". `recv_msg` allows the
+  16 MiB payload for both clip ops (`CLIP_OPS`).

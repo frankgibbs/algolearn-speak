@@ -846,6 +846,42 @@ class TestFloorOverTheWire(WireCase):
         b["thread"].join(10)
 
 
+class TestPlayClipsHoldsTheFloor(WireCase):
+    """play_clips sends one request per clip; the floor, not a lease, keeps another session out
+    between them (DECISION Frank, 2026-12-04; docs/DESIGN_REMOTE_DAEMON.md section 17)."""
+
+    def test_a_session_queued_during_a_set_waits_until_the_set_and_its_holder_are_done(self):
+        import tempfile
+        from test_play_clip import pcm16, wav_bytes
+        tmp = tempfile.mkdtemp(prefix="speak-set-floor-")
+        paths = []
+        for i in range(3):
+            paths.append(os.path.join(tmp, f"{i}.wav"))
+            with open(paths[-1], "wb") as f:
+                f.write(wav_bytes(pcm16(1.0)))
+        self.answered_by_a()
+        self.link.speech_gate = threading.Event()   # A's first clip holds the lock while B queues
+        a = self.in_thread("A", self.a, client._play_clips_sync, [{"path": p} for p in paths], 120, 2.0, 45)
+        wait_until(lambda: self.daemon.lock.snapshot()[1] is not None, "A's first item to hold the lock")
+        # B over a raw socket: as_session patches the client module's identity, which A's later
+        # requests in its thread would pick up.
+        s = socket.create_connection(self.daemon._server.server_address, timeout=10)
+        self.addCleanup(s.close)
+        proto.send_msg(s, {"op": proto.OP_CONVERSE, proto.FIELD_PROTOCOL: proto.PROTOCOL_VERSION, **ID_B,
+                           "text": "Two.", **client._listen_fields(120, 2.0, 45), "expect_generation": None,
+                           proto.FIELD_PERSONA_SEEN: seen_key(self.daemon, ID_B)})
+        self.waiting(1)
+        self.link.speech_gate.set()
+        a["thread"].join(10)
+        self.assertIn("[played all 3 clips, 3.0s of clips]", a.get("result", a.get("error")))
+        self.assertEqual(self.daemon.lock.snapshot(), (False, None, 1))   # B still waits behind A's floor
+        self.as_session(self.a, client._speak_sync, "Will do, talk soon.")
+        replies = [proto.recv_msg(s)[0] for _ in range(2)]   # "started", then B's answer
+        self.assertTrue(replies[-1]["ok"], replies)
+        takes = [e["project"] for e in self.floor_events() if e["event"] == d.FLOOR_TAKE_EVENT]
+        self.assertEqual(takes, ["algolearn-speak", "algolearn-hedge"])   # no other take in the set
+
+
 class TestSignOffHangUpOverTheWire(WireCase):
     """Owner decisions 2026-10-28, through the real daemon and the client's own code."""
 
