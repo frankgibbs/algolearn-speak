@@ -197,12 +197,12 @@ def _current_persona_seen() -> str | None:
         return _persona_seen
 
 
-def _request(op: str, fields: dict, budget: float) -> dict:
+def _request(op: str, fields: dict, budget: float, payload: bytes = b"") -> dict:
     """One request on its own connection. Tool ops wait for the daemon's "started" with no
     timeout (the queue never rejects), then for the final reply within `budget` seconds;
     quick ops get one reply within `budget`. A failure reply is raised as the error its kind
     names; a stalled daemon raises RuntimeError, never TimeoutError, so it is never mistaken
-    for "no speech detected"."""
+    for "no speech detected". `payload` goes after the header (play_clip's WAV file only)."""
     addr = _address()
     if op in proto.LOCKED_OPS:
         fields = {**_identity_fields(), proto.FIELD_PERSONA_SEEN: _current_persona_seen(), **fields}
@@ -219,7 +219,17 @@ def _request(op: str, fields: dict, budget: float) -> dict:
             abort.attach(sock)
         try:
             proto.enable_keepalive(sock)
-            proto.send_msg(sock, {"op": op, proto.FIELD_PROTOCOL: proto.PROTOCOL_VERSION, **fields})
+            header = {"op": op, proto.FIELD_PROTOCOL: proto.PROTOCOL_VERSION, **fields}
+            if payload:   # the connect timeout would also bound sending a large clip: allow 1 MB/s
+                send_seconds = CONNECT_TIMEOUT_SECONDS + len(payload) / 1_000_000
+                sock.settimeout(send_seconds)
+                try:
+                    proto.send_msg(sock, header, payload)
+                except TimeoutError:
+                    raise RuntimeError(f"sending the {len(payload)}-byte clip to the speak daemon at {addr} "
+                                       f"timed out after {send_seconds:.0f}s") from None
+            else:
+                proto.send_msg(sock, header, payload)
             if op in proto.LOCKED_OPS:
                 sock.settimeout(None)
                 reply, _ = proto.recv_msg(sock)
@@ -243,8 +253,8 @@ def _request(op: str, fields: dict, budget: float) -> dict:
     if not reply.get("ok"):
         message = reply.get("error") or f"speak daemon reported an error without a message: {reply!r}"
         kind = reply.get("kind")
-        if op in proto.PERSONA_OPS and message == f"unknown op {op!r}":
-            # A daemon older than protocol 4 does not know the persona ops (and sends no version).
+        if (op in proto.PERSONA_OPS or op == proto.OP_PLAY_CLIP) and message == f"unknown op {op!r}":
+            # A daemon older than this client does not know the op (persona ops: protocol 4).
             message = (f"protocol mismatch: speak daemon at {addr} does not know {op!r}, so it is older than "
                        f"this client's protocol {proto.PROTOCOL_VERSION}; deploy the daemon, or use the client "
                        "that matches it (git pull) and reconnect /mcp")
@@ -449,6 +459,43 @@ def _enrol_voice_sync(text: str) -> str:
     return _enrol_voice_result(reply)
 
 
+def _read_clip(path: str) -> bytes:
+    """The WAV file at `path` (absolute or starting with ~, on this computer), checked only for
+    being a non-empty file within proto.MAX_CLIP_BYTES: the daemon decodes it and says what is wrong."""
+    full = os.path.expanduser(path)
+    if not os.path.isabs(full):
+        raise ValueError(f"play_clip: {path!r} is relative; give an absolute path or one starting with ~")
+    if not os.path.isfile(full):
+        raise ValueError(f"play_clip: {full!r} is not a file on this computer")
+    with open(full, "rb") as f:
+        data = f.read(proto.MAX_CLIP_BYTES + 1)
+    if not data:
+        raise ValueError(f"play_clip: {full!r} is empty")
+    if len(data) > proto.MAX_CLIP_BYTES:
+        raise ValueError(f"play_clip: {full!r} is over the {proto.MAX_CLIP_BYTES}-byte limit")
+    return data
+
+
+def _play_clip_result(reply: dict) -> str:
+    clip, played = reply["clip_seconds"], reply["played_seconds"]
+    if reply["interrupted"]:
+        heard = reply["text"] if "text" in reply else (
+            "[he said nothing after interrupting; the call is up: listen() to hear him]")
+        return (f"{_lead(reply)}[interrupted by the owner after {played:.1f}s of the {clip:.1f}s clip; "
+                f"he has the turn]\n{heard}{AUDIO_NOTE}")
+    return f"{_lead(reply)}[played the {clip:.1f}s clip]\n{reply['text']}{AUDIO_NOTE}"
+
+
+def _play_clip_sync(path: str, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> str:
+    data = _read_clip(path)
+    budget = 60.0 + proto.MAX_CLIP_SECONDS + _listen_budget(max_seconds, start_timeout_seconds) + _announce_budget()
+    reply = _request(proto.OP_PLAY_CLIP,
+                     {**_listen_fields(max_seconds, silence_seconds, start_timeout_seconds),
+                      "expect_generation": _current_generation()},
+                     budget, data)
+    return _play_clip_result(reply)
+
+
 def _hang_up_sync() -> str:
     global _call_generation
     try:
@@ -637,7 +684,7 @@ async def _run(fn, *args):
 
 
 _QUEUE_NOTE = """
-    Status: speak/listen/converse/call/hang_up are serialized through one
+    Status: speak/listen/converse/play_clip/call/hang_up are serialized through one
     lock in the speak daemon, shared by every Claude Code session on every
     computer -- there is only one Telegram call. If another tool call is in
     progress anywhere, this one queues and waits; it is never rejected. Use
@@ -806,6 +853,31 @@ async def converse(text: str, max_seconds: float = proto.LISTEN_MAX_SECONDS,
                    silence_seconds: float = proto.LISTEN_SILENCE_SECONDS,
                    start_timeout_seconds: float = proto.LISTEN_START_TIMEOUT_SECONDS) -> str:
     return await _run(_converse_sync, text, max_seconds, silence_seconds, start_timeout_seconds)
+
+
+@mcp.tool()
+@_doc("""Play a recorded WAV clip over the connected Telegram call, then listen for the reply. Returns the owner's words.
+
+    For letting the owner hear audio on the call, such as text-to-speech samples. `path`
+    is a WAV file on this computer (absolute, or starting with ~); it is sent to the speak
+    daemon with the request, so it needs no copy on patrick. Accepted: PCM 8/16/24/32-bit
+    or float, mono or stereo (mixed down), 8 to 48 kHz, up to 120 s and 16 MiB. A bad file
+    raises ValueError before anything plays. Nothing is said before or after the clip:
+    say what he is about to hear with converse() first, and ask your question in the
+    clip's reply turn or the next converse().
+
+    Takes listen's parameters and returns as converse does: "[played the <n>s clip]",
+    then his words. TimeoutError if nobody speaks within `start_timeout_seconds`; the call
+    is still up, so reopen the ear with `listen()`. While the clip plays, "let me interrupt"
+    cuts it and he has the turn: "[interrupted by the owner after <n>s of the <m>s clip;
+    he has the turn]" and his words. "hold on" is not acted on during a clip.
+
+    play_clip() keeps the floor, like converse().
+""" + _SPEAKER_NOTE + _QUEUE_NOTE + _CALL_NOTE)
+async def play_clip(path: str, max_seconds: float = proto.LISTEN_MAX_SECONDS,
+                    silence_seconds: float = proto.LISTEN_SILENCE_SECONDS,
+                    start_timeout_seconds: float = proto.LISTEN_START_TIMEOUT_SECONDS) -> str:
+    return await _run(_play_clip_sync, path, max_seconds, silence_seconds, start_timeout_seconds)
 
 
 @mcp.tool()

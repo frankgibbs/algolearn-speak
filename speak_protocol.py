@@ -7,12 +7,14 @@ client computer needs no numpy, torch or ntgcalls. speak_telegram.py imports its
 outcome and state strings from here, so each one is defined once.
 
 Framing (both directions): a 4-byte big-endian header length, a UTF-8 JSON
-header, then `header["payload_len"]` raw bytes. Only text crosses the wire, so
-payloads are empty in practice; the field stays for the framing's own checks.
+header, then `header["payload_len"]` raw bytes. Only one request carries a payload:
+`play_clip`, whose payload is the WAV file to play (up to MAX_CLIP_BYTES). Every other
+request and every reply carries text only, and its payload is empty (up to
+MAX_PAYLOAD_BYTES is framed; the daemon refuses a payload on any op but play_clip).
 
 One request per TCP connection. Quick ops (`ping`, `status`, `debug`,
 `set_debug`) get one reply. Tool ops (`speak`, `listen`, `converse`, `call`,
-`hang_up`) wait for the daemon's audio lock and get two: `{"ok": true,
+`hang_up`, `enrol_voice`, `play_clip`) wait for the daemon's audio lock and get two: `{"ok": true,
 "phase": "started"}` the moment the daemon holds the lock, then the final
 reply. A failure is `{"ok": false, "error": "...", "kind": KIND_*}`.
 
@@ -56,7 +58,8 @@ import time
 
 DAEMON_PORT = 8765
 MAX_HEADER_BYTES = 1 << 20
-MAX_PAYLOAD_BYTES = 1 << 20   # text only crosses the wire
+MAX_PAYLOAD_BYTES = 1 << 20   # every message but a play_clip request: text only crosses the wire
+MAX_CLIP_BYTES = 16 << 20     # a play_clip request's WAV: about 5.8 minutes of 24 kHz mono int16
 
 # The wire version. Bump it whenever a request or reply changes in a way an older peer
 # would misread. The unversioned protocol before it counts as 1; 2 is Release 2 of
@@ -111,9 +114,18 @@ ENROL_MAX_SECONDS = 45.0            # the enrolment capture: up to this long fro
                                     # of speech, twice ENROL_MIN_SPEECH_SECONDS; design 12.7), then the chime,
 ENROL_SILENCE_SECONDS = 4.0         # ending after this much silence (a pause to think is not the end),
 ENROL_START_TIMEOUT_SECONDS = 30.0  # if he starts within this
+# A recorded clip played down the call (DECISION Frank, 2026-12-03: to hear TTS samples on the call):
+# request {max_seconds, silence_seconds, start_timeout_seconds, expect_generation} with the WAV file
+# as the payload; played as converse speaks, then the same listen. Reply {"text", "clip_seconds",
+# "played_seconds", "interrupted"}; "text" is absent when he interrupted and then said nothing. No
+# version bump: an older client never sends it. An older daemon answers a clip of up to 1 MiB
+# "unknown op" (the client reports that as a protocol mismatch) and closes the connection without a
+# reply on a larger one (the client raises "failed during 'play_clip'").
+OP_PLAY_CLIP = "play_clip"
+MAX_CLIP_SECONDS = 120.0   # the longest clip play_clip plays
 QUICK_OPS = frozenset({OP_PING, OP_STATUS, OP_DEBUG, OP_SET_DEBUG, OP_MISSED_CALLS}) | PERSONA_OPS
 VERSIONLESS_OPS = frozenset({OP_STATUS, OP_DEBUG, OP_SET_DEBUG, OP_MISSED_CALLS})   # served to a client of any protocol
-LOCKED_OPS = frozenset({OP_SPEAK, OP_LISTEN, OP_CONVERSE, OP_CALL, OP_HANG_UP, OP_ENROL_VOICE})
+LOCKED_OPS = frozenset({OP_SPEAK, OP_LISTEN, OP_CONVERSE, OP_CALL, OP_HANG_UP, OP_ENROL_VOICE, OP_PLAY_CLIP})
 VOICED_OPS = frozenset({OP_SPEAK, OP_CONVERSE, OP_CALL, OP_ENROL_VOICE})   # refused before the lock on a stale persona_seen
 PHASE_STARTED = "started"
 
@@ -242,8 +254,9 @@ def recv_msg(sock: socket.socket, deadline: float | None = None) -> tuple[dict, 
     if not isinstance(header, dict):
         raise ValueError(f"message header is not a JSON object: {header!r}")
     plen = header.get("payload_len", 0)
-    if not isinstance(plen, int) or plen < 0 or plen > MAX_PAYLOAD_BYTES:
-        raise ValueError(f"bad payload_len {plen!r}")
+    limit = MAX_CLIP_BYTES if header.get("op") == OP_PLAY_CLIP else MAX_PAYLOAD_BYTES
+    if not isinstance(plen, int) or isinstance(plen, bool) or plen < 0 or plen > limit:
+        raise ValueError(f"bad payload_len {plen!r} (the limit for this message is {limit} bytes)")
     return header, _recv_exact(sock, plen, deadline) if plen else b""
 
 

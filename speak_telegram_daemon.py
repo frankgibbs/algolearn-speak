@@ -61,6 +61,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import faulthandler
+import io
 import json
 import logging
 import math
@@ -74,6 +75,7 @@ import socketserver
 import sys
 import threading
 import time
+import warnings
 import zoneinfo
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -81,6 +83,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 import numpy as np
+from scipy.io import wavfile
 
 import speak_mood as mood
 import speak_protocol as proto
@@ -600,6 +603,55 @@ class Session:
     def expect(self, generation: str | None) -> None:
         self.generation = generation
         self.changed = True
+
+
+CLIP_ACCEPT = frozenset({proto.CMD_INTERRUPT})   # play_clip acts on "let me interrupt" only; "hold on" plays on
+CLIP_MIN_RATE, CLIP_MAX_RATE = 8_000, 48_000
+
+
+def decode_clip(data: bytes) -> tuple[np.ndarray, int]:
+    """A play_clip payload (a WAV file) -> (mono float32 in [-1, 1], its sample rate). PCM
+    8/16/24/32-bit or float WAV; mono, or stereo mixed down to mono; CLIP_MIN_RATE..CLIP_MAX_RATE;
+    up to proto.MAX_CLIP_SECONDS. Anything else raises ValueError saying what it is."""
+    if not data:
+        raise ValueError("play_clip carried no WAV file (empty payload)")
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rate, samples = wavfile.read(io.BytesIO(data))
+    except Exception as e:   # scipy raises ValueError, or struct/EOF errors on a truncated file
+        raise ValueError(f"play_clip payload is not a readable WAV file: {type(e).__name__}: {e}") from e
+    for w in caught:   # a data chunk longer than the file: scipy only warns and returns what is there
+        if "EOF" in str(w.message):
+            raise ValueError(f"play_clip WAV is truncated: {w.message}")
+    if not CLIP_MIN_RATE <= rate <= CLIP_MAX_RATE:
+        raise ValueError(f"play_clip WAV is {rate} Hz; it must be {CLIP_MIN_RATE} to {CLIP_MAX_RATE} Hz")
+    if samples.ndim == 2:
+        if samples.shape[1] not in (1, 2):
+            raise ValueError(f"play_clip WAV has {samples.shape[1]} channels; it must be mono or stereo")
+    elif samples.ndim != 1:
+        raise ValueError(f"play_clip WAV has an unexpected shape {samples.shape}")
+    kind = samples.dtype
+    if kind == np.uint8:
+        audio = (samples.astype(np.float32) - 128.0) / 128.0
+    elif kind == np.int16:
+        audio = samples.astype(np.float32) / 32768.0
+    elif kind == np.int32:
+        audio = (samples.astype(np.float64) / 2147483648.0).astype(np.float32)
+    elif kind in (np.float32, np.float64):
+        audio = samples.astype(np.float32)
+    else:
+        raise ValueError(f"play_clip WAV sample type {kind} is not supported")
+    if audio.ndim == 2:
+        audio = audio.mean(axis=1, dtype=np.float32)
+    if len(audio) == 0:
+        raise ValueError("play_clip WAV has no samples")
+    if not np.isfinite(audio).all():
+        raise ValueError("play_clip WAV has non-finite samples")
+    seconds = len(audio) / rate
+    if seconds > proto.MAX_CLIP_SECONDS:
+        raise ValueError(f"play_clip WAV is {seconds:.1f}s; the limit is {proto.MAX_CLIP_SECONDS:g}s")
+    return audio, int(rate)
 
 
 def _was_interrupted(spoken: "Spoken") -> bool:
@@ -1168,6 +1220,39 @@ class SpeakService:
             return self._hold_expired(sess, "converse", spoken, {})
         return {"text": heard, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1)}
 
+    def play_clip(self, sess: Session, clip: np.ndarray, rate: int, max_seconds: float, silence_seconds: float,
+                  start_timeout_seconds: float) -> dict:
+        """A recorded clip (decode_clip's output) played down the call, then the reply heard as
+        converse hears it (DECISION Frank, 2026-12-03: to hear TTS samples on the call). Takes
+        the turn and keeps the floor as converse does. The clip pulses the case lights in the
+        session's persona colour. While it plays only "let me interrupt" is acted on: it cuts the
+        clip and he has the turn (his words are heard with this op's listen parameters; none
+        within the start timeout leaves "text" out). "hold on" is not acted on: a clip is short,
+        and it has no sentences to resume at. Reply {"text", "clip_seconds", "played_seconds",
+        "interrupted"}. No speech after a clip that played through raises NoSpeech, as converse."""
+        self.require_call(sess, "play_clip")
+        self._take_turn(sess, "play_clip")
+        clip_seconds = len(clip) / rate
+        box: dict[str, tg.PlayOutcome] = {}
+
+        def round_trip() -> str | None:
+            colour = self.personas.persona_of(sess.speaker.project).pulse_colour
+            box["out"] = out = self.link.play_watched(iter([("clip", clip)]), rate, self.classify, CLIP_ACCEPT, colour)
+            if out.command == proto.CMD_INTERRUPT:
+                log.info("play_clip: interrupted after %.1fs of %.1fs", out.seconds, clip_seconds)
+                return self._listen_after_interrupt(max_seconds, silence_seconds, start_timeout_seconds)
+            if out.command is not None:
+                raise RuntimeError(f"play_clip: the watch returned {out.command!r}, which it does not accept")
+            return self._listen(max_seconds, silence_seconds, start_timeout_seconds)
+
+        heard = self.guard_call(sess, "play_clip", round_trip)
+        out = box["out"]
+        reply = {"clip_seconds": round(clip_seconds, 2), "played_seconds": round(out.seconds, 2),
+                 "interrupted": out.command == proto.CMD_INTERRUPT}
+        if heard is not None:
+            reply["text"] = heard
+        return reply
+
     def enrol_voice(self, sess: Session, text: str, client_left: Callable[[], bool]) -> dict:
         """The owner's voiceprint (docs/DESIGN_REMOTE_DAEMON.md 12.3): `text` (asking him to talk
         alone for about half a minute) is spoken as converse speaks, then one long capture
@@ -1383,11 +1468,15 @@ class _Handler(socketserver.BaseRequestHandler):
         daemon: SpeakDaemon = self.server.daemon  # type: ignore[attr-defined]
         peer = self.client_address[0]
         try:
-            req, _payload = proto.recv_msg(self.request)
+            req, payload = proto.recv_msg(self.request)
         except (ConnectionError, OSError, ValueError) as e:
             log.warning("request from %s could not be read: %s", peer, e)
             return
         op = req.get("op")
+        if payload and op != proto.OP_PLAY_CLIP:
+            self._send(peer, _error_reply(ValueError(f"{op!r} carries no payload; only "
+                                                     f"{proto.OP_PLAY_CLIP!r} does ({len(payload)} bytes sent)")))
+            return
         if op not in proto.VERSIONLESS_OPS and (op in proto.QUICK_OPS or op in proto.LOCKED_OPS):
             try:
                 daemon.admit(op, req)
@@ -1395,6 +1484,15 @@ class _Handler(socketserver.BaseRequestHandler):
                 log.warning("%s from %s refused: %s", op, peer, e)
                 self._send(peer, _error_reply(e))
                 return
+        clip: tuple[np.ndarray, int] | None = None
+        if op == proto.OP_PLAY_CLIP:
+            try:   # refused before the lock, as admit refuses: a bad file never waits in the queue
+                clip = decode_clip(payload)
+            except ValueError as e:
+                log.warning("%s from %s refused: %s", op, peer, e)
+                self._send(peer, _error_reply(e))
+                return
+            del payload   # only the decoded clip is kept while the request queues
         if op in proto.QUICK_OPS:
             try:
                 reply = {"ok": True, proto.FIELD_PROTOCOL: proto.PROTOCOL_VERSION, **daemon.quick(op, req)}
@@ -1423,7 +1521,7 @@ class _Handler(socketserver.BaseRequestHandler):
                     return
                 log.info("%s from %s: started", op, peer)
                 t_started = time.time()
-                reply = daemon.run_locked(op, req, lambda: _peer_left(self.request))
+                reply = daemon.run_locked(op, req, lambda: _peer_left(self.request), clip)
         finally:
             daemon.lock.release()
         if self._send(peer, reply) and t_started is not None:
@@ -1770,7 +1868,8 @@ class SpeakDaemon:
             return {"daemon": "running", "debug": self.debug.enabled}
         raise ValueError(f"unknown op {op!r}")
 
-    def run_locked(self, op: str, req: dict, client_left: Callable[[], bool]) -> dict:
+    def run_locked(self, op: str, req: dict, client_left: Callable[[], bool],
+                   clip: tuple[np.ndarray, int] | None = None) -> dict:
         """One tool op with the lock held. The reply carries "expect" when the session's
         call expectation changed (an int, or null to clear), REPLY_SWITCHED_FROM when a
         switch of session was announced before the op's audio, REPLY_CALL_ENDED when the
@@ -1778,7 +1877,8 @@ class SpeakDaemon:
         project's "<id>:<words_revision>" is not the one the request's persona_seen names
         (another persona, or its name or personality changed while the op was queued or
         playing). `client_left` says whether
-        the request's client has gone away; a hold polls it (speak, converse)."""
+        the request's client has gone away; a hold polls it (speak, converse). `clip` is play_clip's
+        decoded WAV (decode_clip, run by the handler before the lock); None for every other op."""
         svc = self.service
         sess: Session | None = None
         try:
@@ -1793,6 +1893,10 @@ class SpeakDaemon:
                     result = svc.listen(sess, *_listen_args(req))
                 elif op == proto.OP_CONVERSE:
                     result = svc.converse(sess, _text(req, "text"), *_listen_args(req), client_left)
+                elif op == proto.OP_PLAY_CLIP:
+                    if clip is None:
+                        raise RuntimeError("play_clip reached run_locked without its decoded clip")
+                    result = svc.play_clip(sess, *clip, *_listen_args(req))
                 elif op == proto.OP_ENROL_VOICE:
                     result = svc.enrol_voice(sess, _text(req, "text"), client_left)
                 elif op == proto.OP_CALL:
