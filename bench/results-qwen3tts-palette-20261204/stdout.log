@@ -1,0 +1,55 @@
+2026-12-04T19:56:55.229829176Z /bin/sh: 1: sox: not found
+2026-12-04T19:56:55.230021259Z SoX could not be found!
+2026-12-04T19:56:55.230032849Z 
+2026-12-04T19:56:55.230036249Z     If you do not have SoX, proceed here:
+2026-12-04T19:56:55.230038779Z      - - - http://sox.sourceforge.net/ - - -
+2026-12-04T19:56:55.230041199Z 
+2026-12-04T19:56:55.230043529Z     If you do (or think that you should) have SoX, double-check your
+2026-12-04T19:56:55.230045939Z     path variables.
+2026-12-04T19:56:55.230048309Z     
+2026-12-04T19:57:03.344469067Z loaded Qwen3-TTS-12Hz-1.7B-CustomVoice (custom_voice) on NVIDIA GeForce RTX 5090
+2026-12-04T19:57:09.438018266Z palette_custom/calm_none_s2240: 73 frames, prefill 30, peak 0.5312
+2026-12-04T19:57:11.514900339Z palette_custom/calm_none_s2241: 77 frames, prefill 30, peak 0.5234
+2026-12-04T19:57:13.342862707Z palette_custom/calm_none_s2242: 68 frames, prefill 30, peak 0.5195
+2026-12-04T19:57:14.986862493Z palette_custom/sarcastic_none_s2240: 62 frames, prefill 28, peak 0.6367
+2026-12-04T19:57:16.573829431Z palette_custom/sarcastic_none_s2241: 59 frames, prefill 28, peak 0.5156
+2026-12-04T19:57:18.013286740Z palette_custom/sarcastic_none_s2242: 54 frames, prefill 28, peak 0.6406
+2026-12-04T19:57:19.638671720Z palette_custom/sarcastic_card_s2240: 61 frames, prefill 37, peak 0.5469
+2026-12-04T19:57:21.431831618Z palette_custom/sarcastic_card_s2241: 67 frames, prefill 37, peak 0.582
+2026-12-04T19:57:23.074155881Z palette_custom/sarcastic_card_s2242: 62 frames, prefill 37, peak 0.6406
+2026-12-04T19:57:24.697672734Z palette_custom/sarcastic_strong_s2240: 61 frames, prefill 51, peak 0.4863
+2026-12-04T19:57:26.480646946Z palette_custom/sarcastic_strong_s2241: 67 frames, prefill 51, peak 0.7734
+2026-12-04T19:57:28.170725723Z palette_custom/sarcastic_strong_s2242: 63 frames, prefill 51, peak 0.4727
+2026-12-04T19:57:31.410249430Z palette_custom/annoyed_none_s2240: 124 frames, prefill 33, peak 0.6289
+2026-12-04T19:57:34.479026625Z palette_custom/annoyed_none_s2241: 118 frames, prefill 33, peak 0.6797
+2026-12-04T19:57:37.530845387Z palette_custom/annoyed_none_s2242: 117 frames, prefill 33, peak 0.6836
+2026-12-04T19:57:40.083476611Z palette_custom/annoyed_card_s2240: 97 frames, prefill 41, peak 0.5625
+2026-12-04T19:57:42.439928207Z palette_custom/annoyed_card_s2241: 90 frames, prefill 41, peak 0.6562
+2026-12-04T19:57:44.801856192Z palette_custom/annoyed_card_s2242: 90 frames, prefill 41, peak 0.5898
+2026-12-04T19:57:47.008711241Z palette_custom/annoyed_strong_s2240: 83 frames, prefill 52, peak 0.5391
+2026-12-04T19:57:49.571680372Z palette_custom/annoyed_strong_s2241: 95 frames, prefill 52, peak 0.7188
+2026-12-04T19:57:51.835595300Z palette_custom/annoyed_strong_s2242: 86 frames, prefill 52, peak 0.7266
+2026-12-04T19:57:54.055967983Z palette_custom/amused_none_s2240: 84 frames, prefill 33, peak 0.6641
+2026-12-04T19:57:56.155499870Z palette_custom/amused_none_s2241: 79 frames, prefill 33, peak 0.6797
+2026-12-04T19:57:59.926122052Z palette_custom/amused_none_s2242: 145 frames, prefill 33, peak 0.6562
+2026-12-04T19:58:02.221908257Z palette_custom/amused_strong_s2240: 87 frames, prefill 47, peak 0.4785
+2026-12-04T19:58:04.743621346Z palette_custom/amused_strong_s2241: 96 frames, prefill 47, peak 0.6094
+2026-12-04T19:58:06.755006817Z palette_custom/amused_strong_s2242: 76 frames, prefill 47, peak 0.7656
+2026-12-04T19:58:08.959755885Z palette_custom/happy_card_s2240: 83 frames, prefill 38, peak 0.4844
+2026-12-04T19:58:11.781967659Z palette_custom/happy_card_s2241: 108 frames, prefill 38, peak 0.5352
+2026-12-04T19:58:13.423966926Z palette_custom/happy_card_s2242: 62 frames, prefill 38, peak 0.6172
+2026-12-04T19:58:13.425179664Z custom: 30 cases written
+2026-12-04T19:58:20.659164806Z loaded Qwen3-TTS-12Hz-1.7B-VoiceDesign (voice_design) on NVIDIA GeForce RTX 5090
+2026-12-04T19:58:24.674359179Z palette_design/calm_none_s2240: 55 frames, prefill 63, peak 0.6992
+2026-12-04T19:58:26.229491409Z palette_design/calm_none_s2241: 58 frames, prefill 63, peak 0.5938
+2026-12-04T19:58:28.041735780Z palette_design/calm_none_s2242: 68 frames, prefill 63, peak 0.5625
+2026-12-04T19:58:29.549100514Z palette_design/sarcastic_s2240: 56 frames, prefill 80, peak 0.707
+2026-12-04T19:58:31.299544649Z palette_design/sarcastic_s2241: 66 frames, prefill 80, peak 0.8008
+2026-12-04T19:58:33.194821553Z palette_design/sarcastic_s2242: 71 frames, prefill 80, peak 0.6523
+2026-12-04T19:58:35.051915168Z palette_design/annoyed_s2240: 70 frames, prefill 79, peak 0.5938
+2026-12-04T19:58:36.961779902Z palette_design/annoyed_s2241: 72 frames, prefill 79, peak 0.668
+2026-12-04T19:58:38.978366617Z palette_design/annoyed_s2242: 76 frames, prefill 79, peak 0.5195
+2026-12-04T19:58:41.015595350Z palette_design/amused_s2240: 77 frames, prefill 77, peak 0.6836
+2026-12-04T19:58:42.810220148Z palette_design/amused_s2241: 67 frames, prefill 77, peak 0.7305
+2026-12-04T19:58:44.547680596Z palette_design/amused_s2242: 65 frames, prefill 77, peak 0.6094
+2026-12-04T19:58:44.548355835Z design: 12 cases written
