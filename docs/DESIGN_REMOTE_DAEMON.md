@@ -2807,3 +2807,12 @@ listens once, after the last clip.
   reports as a protocol mismatch; past 1 MiB it closes the connection, which
   the client reports as "failed during 'play_set'". `recv_msg` allows the
   16 MiB payload for both clip ops (`CLIP_OPS`).
+
+## 18. Turn taking: a model end of turn and barge-in (2026-12-05)
+
+DECISION (Frank, 2026-12-05, call): the "stick with turns" decision of 14.8 is
+reversed. A model (Smart Turn v3) predicts the end of his turn, so Lester
+answers after a short beat when it is confident and waits up to 2.0 s when it
+is not; and real speech from him while Lester speaks stops playback and is kept
+(barge-in). The design, the offline measurements on the kept reply clips, the
+settings and the live log events are in `docs/DESIGN_TURN_TAKING.md`. Not built.

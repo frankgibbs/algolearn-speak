@@ -1,0 +1,88 @@
+{
+ "calls": 767,
+ "playback_hours": 48.102130555555554,
+ "utterances": 7864,
+ "results": {
+  "too_long": 1346,
+  "no_leading_pause": 2036,
+  "transcribed": 2871,
+  "too_short": 1611
+ },
+ "length_ms_quantiles": [
+  144.0,
+  272.0,
+  880.0,
+  2032.0,
+  3622.399999999994
+ ],
+ "calls_over_1min": 542,
+ "speech_share_of_playback_quantiles": [
+  0.0,
+  0.004412460662269669,
+  0.04730435512763099,
+  0.21530648124685386,
+  0.6094313779204007
+ ],
+ "calls_over_1min_with_no_utterance": 109,
+ "per_hour_by_min_length": {
+  "0.3": 122.13596221511787,
+  "0.5": 103.07235755958372,
+  "0.8": 85.3808335008492,
+  "1.0": 75.73469112334884,
+  "1.5": 55.839522469754314,
+  "2.0": 41.910825502243
+ },
+ "barge_in_with_leading_pause": {
+  "0.5": {
+   "per_playback_hour": 73.0113190297011,
+   "per_playback_minute_by_call_quantiles_50_75_90_99": [
+    0.0,
+    1.1918751583105887,
+    3.909878963387866,
+    7.894936773396162
+   ],
+   "calls_with_none": 0.5092250922509225
+  },
+  "0.8": {
+   "per_playback_hour": 60.01813156000771,
+   "per_playback_minute_by_call_quantiles_50_75_90_99": [
+    0.0,
+    0.9814515389702178,
+    3.203097144533537,
+    7.072678566777745
+   ],
+   "calls_with_none": 0.5535055350553506
+  },
+  "1.0": {
+   "per_playback_hour": 52.84589207673696,
+   "per_playback_minute_by_call_quantiles_50_75_90_99": [
+    0.0,
+    0.7450639599380878,
+    2.687126788869459,
+    6.653398069290726
+   ],
+   "calls_with_none": 0.5793357933579336
+  },
+  "1.5": {
+   "per_playback_hour": 38.93798420917715,
+   "per_playback_minute_by_call_quantiles_50_75_90_99": [
+    0.0,
+    0.5592920719547035,
+    1.929554354049463,
+    5.708420901218844
+   ],
+   "calls_with_none": 0.6402214022140221
+  },
+  "2.0": {
+   "per_playback_hour": 28.56422333337395,
+   "per_playback_minute_by_call_quantiles_50_75_90_99": [
+    0.0,
+    0.34737719310677984,
+    1.5433820937288787,
+    4.578595553330741
+   ],
+   "calls_with_none": 0.6808118081180812
+  }
+ },
+ "transcribed_with_debug_on": 70
+}
