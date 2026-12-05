@@ -196,10 +196,11 @@ class StubVAD:
         self.speaking = False
         self.quiet = 0
         self.sample = 0
+        self.loud = None
 
     def __call__(self, block):
         self.sample += len(block)
-        loud = float(np.sqrt(np.mean(block ** 2))) > 0.02
+        loud = self.loud = float(np.sqrt(np.mean(block ** 2))) > 0.02
         if loud and not self.speaking:
             self.speaking = True
             self.quiet = 0
@@ -211,6 +212,9 @@ class StubVAD:
                 self.quiet = 0
                 return {"end": 0}
         return None
+
+    def prob(self):
+        return 1.0 if self.loud else 0.0
 
     def silence(self):
         if not self.speaking or not self.quiet:
@@ -227,6 +231,9 @@ def speech_frames(seconds: float, loud: bool = True) -> list[bytes]:
         mono = (0.3 * np.sin(2 * np.pi * 220 * (t + i * 0.01))) if loud else np.zeros_like(t)
         out.append(np.repeat((mono * 32767).astype(np.int16), 2).tobytes())
     return out
+
+
+BEEP = (0.5 * np.sin(2 * np.pi * 880 * np.arange(4800) / 24000)).astype(np.float32)   # 0.2 s, at 24 kHz
 
 
 class LinkCase(unittest.TestCase):
@@ -782,6 +789,47 @@ class TestRecord(LinkCase):
         It.temp_end, It.triggered = 1024, False
         self.assertIsNone(vad.silence())
 
+    def test_the_capture_keeps_the_vads_probability_per_block(self):
+        # the tail diagnostic (docs/DESIGN_TURN_TAKING.md 4.5): one probability per block of the
+        # returned audio, trimmed to the pre-roll with it
+        self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        result = {}
+        t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(10, 0.3, 5, None, 24000, turn=None)))
+        t.start()
+        self.wait_until(lambda: self.link._listening)
+        self.push_incoming(speech_frames(1.0, loud=False) + speech_frames(1.0) + speech_frames(0.6, loud=False))
+        t.join(5)
+        audio, probs = result["audio"], self.link.last_capture_vad()
+        self.assertEqual(len(probs) * tg.VAD_BLOCK, len(audio))
+        self.assertLess(len(audio) / tg.VAD_RATE, 2.0)   # the leading quiet was trimmed to the pre-roll
+        loud = np.sqrt(np.mean(audio.reshape(-1, tg.VAD_BLOCK) ** 2, axis=1)) > 0.02
+        self.assertEqual(list(probs), [1.0 if x else 0.0 for x in loud])
+        self.assertEqual(probs[-1], 0.0)
+
+    def test_no_audio_has_no_vad_trace(self):
+        self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        self.assertIs(self.link.record(10, 0.3, 0.3, None, 24000, turn=None), tg.TIMEOUT)
+        with self.assertRaisesRegex(RuntimeError, "no audio"):
+            self.link.last_capture_vad()
+
+    def test_silero_probe_keeps_the_last_blocks_probability(self):
+        class Model:
+            resets = 0
+
+            def __call__(self, x, sr):
+                return SimpleNamespace(item=lambda: 0.42)
+
+            def reset_states(self, batch_size=1):
+                Model.resets += 1
+        probe = tg._ProbeModel(Model())
+        vad = tg._SileroVad(object(), probe)
+        with self.assertRaisesRegex(RuntimeError, "not scored"):
+            vad.prob()
+        probe(None, tg.VAD_RATE)
+        self.assertAlmostEqual(vad.prob(), 0.42)
+        probe.reset_states()
+        self.assertEqual(Model.resets, 1)
+
     def test_queue_cue_returns_before_the_cue_has_played(self):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
         cue = np.full(24000, 0.5, dtype=np.float32)   # 1 s
@@ -892,39 +940,65 @@ class TestEndOfTurn(LinkCase):
         self.model_end()
         self.push_incoming(speech_frames(0.8) + speech_frames(1.2, loud=False))
         with self.assertLogs("speak.telegram", "INFO") as logs:
-            self.assertTrue(self.link.resolve_continuation("converse", own=True))
-        self.assertTrue(any("end of turn: his speech continued" in m for m in logs.output))
+            self.assertTrue(self.link.resolve_continuation("converse", own=True, cue=BEEP, cue_rate=24000))
+        self.assertTrue(any("end of turn: his speech continued" in m and "ear-open beep (200 ms) queued" in m
+                            for m in logs.output), logs.output)
         (e,) = events_named(self.link, tg.TURN_CONTINUED_EVENT)
         self.assertEqual(e["op"], "converse")
         self.assertLess(e["gap_ms"], 1000)
+        self.assertEqual(e["ear_open_beep_ms"], 200)
+        self.assertGreaterEqual(e["detected_ms"], e["gap_ms"])
         self.assertIsNone(self.link._continuation)
         with self.assertRaisesRegex(ValueError, "no cue"):
             self.link.record(10, 1.0, 5, np.zeros(10, dtype=np.float32), 24000, turn=None, resume=True)
         sent = len(self.calls.frames)
         audio = self.link.record(10, 1.0, 5, None, 24000, turn=None, resume=True)
-        self.assertEqual(len(self.calls.frames) - sent < 5, True)   # no cue was played
+        self.assertEqual(len(self.calls.frames) - sent < 5, True)   # record plays no cue: resolve queued the beep
         self.assertGreater(len(audio) / tg.VAD_RATE, 0.7)          # the continued words
         self.assertIsNone(self.link._carried)
         self.assertFalse(self.link._listening)
 
+    def test_the_ear_open_beep_plays_once_and_his_words_during_it_are_heard(self):
+        # DECISION (Frank, 2026-12-05), design 4.4: chime, he keeps talking, beep. The beep is
+        # queued at the detection; frames arriving while it plays stay queued for the resumed capture.
+        self.model_end()
+        loud_before = sum(f != bytes(tg.FRAME_BYTES) for f in self.calls.frames)
+        self.push_incoming(speech_frames(0.3))
+        self.assertTrue(self.link.resolve_continuation("converse", own=True, cue=BEEP, cue_rate=24000))
+        self.push_incoming(speech_frames(1.0) + speech_frames(1.2, loud=False))   # he talks through the beep
+        self.wait_until(lambda: sum(f != bytes(tg.FRAME_BYTES) for f in self.calls.frames) - loud_before >= 20)
+        audio = self.link.record(10, 1.0, 5, None, 24000, turn=None, resume=True)
+        self.assertEqual(sum(f != bytes(tg.FRAME_BYTES) for f in self.calls.frames) - loud_before, 20)   # one 0.2 s beep
+        self.assertGreater(len(audio) / tg.VAD_RATE, 1.2)   # 0.3 s before the beep and 1.0 s during and after it
+        self.assertEqual(len(events_named(self.link, tg.TURN_CONTINUED_EVENT)), 1)
+        self.assertFalse(self.link.resolve_continuation("speak", own=True, cue=BEEP, cue_rate=24000))
+        self.assertEqual(sum(f != bytes(tg.FRAME_BYTES) for f in self.calls.frames) - loud_before, 20)   # no second beep
+
+    def test_a_dropped_continuation_plays_no_beep(self):
+        self.model_end()
+        loud_before = sum(f != bytes(tg.FRAME_BYTES) for f in self.calls.frames)
+        self.assertFalse(self.link.resolve_continuation("speak", own=True, cue=BEEP, cue_rate=24000))
+        time.sleep(0.3)
+        self.assertEqual(sum(f != bytes(tg.FRAME_BYTES) for f in self.calls.frames), loud_before)
+
     def test_no_speech_within_the_window_drops_it(self):
         self.model_end()
         t0 = time.monotonic()
-        self.assertFalse(self.link.resolve_continuation("speak", own=True))
+        self.assertFalse(self.link.resolve_continuation("speak", own=True, cue=BEEP, cue_rate=24000))
         self.assertLess(time.monotonic() - t0, 1.5)
         (e,) = events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)
         self.assertEqual((e["op"], e["own"]), ("speak", True))
         self.assertIsNone(self.link._continuation)
         self.assertFalse(self.link._listening)
         self.assertTrue(self.link._incoming.empty())
-        self.assertFalse(self.link.resolve_continuation("speak", own=True))   # nothing open: False at once
+        self.assertFalse(self.link.resolve_continuation("speak", own=True, cue=BEEP, cue_rate=24000))   # nothing open: False at once
         self.assertEqual(len(events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)), 1)
 
     def test_another_sessions_op_drops_it_unread(self):
         self.model_end()
         self.push_incoming(speech_frames(0.8))
         t0 = time.monotonic()
-        self.assertFalse(self.link.resolve_continuation("speak", own=False))
+        self.assertFalse(self.link.resolve_continuation("speak", own=False, cue=BEEP, cue_rate=24000))
         self.assertLess(time.monotonic() - t0, 0.3)
         (e,) = events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)
         self.assertFalse(e["own"])
@@ -966,10 +1040,10 @@ class TestEndOfTurn(LinkCase):
     def test_a_continued_turn_whose_op_failed_is_dropped_by_the_next_op(self):
         self.model_end()
         self.push_incoming(speech_frames(0.8) + speech_frames(1.2, loud=False))
-        self.assertTrue(self.link.resolve_continuation("converse", own=True))
+        self.assertTrue(self.link.resolve_continuation("converse", own=True, cue=BEEP, cue_rate=24000))
         # the op that resolved it fails before record(resume=True): the next op is not stuck
         with self.assertLogs("speak.telegram", "WARNING") as logs:
-            self.assertFalse(self.link.resolve_continuation("speak", own=True))
+            self.assertFalse(self.link.resolve_continuation("speak", own=True, cue=BEEP, cue_rate=24000))
         self.assertTrue(any("never heard" in m for m in logs.output), logs.output)
         self.assertEqual(events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)[-1]["reason"], "op_failed")
         self.assertIsNone(self.link._carried)

@@ -40,6 +40,18 @@ OTHER_V = np.zeros(spk.EMBEDDING_DIM, dtype=np.float32)
 OTHER_V[1] = 1.0
 
 
+def quiet_vad(audio: np.ndarray) -> spk.VadTrace:
+    """A capture VAD trace for `audio`: every block quiet."""
+    return spk.VadTrace(np.zeros(len(audio) // tg.VAD_BLOCK, np.float32), tg.VAD_BLOCK, tg.VAD_THRESHOLD,
+                        tg.VAD_END_THRESHOLD)
+
+
+def files_under(directory: str) -> list[str]:
+    """Every file in a clip store, tails included, as paths relative to it."""
+    return sorted([f for f in os.listdir(directory) if os.path.isfile(os.path.join(directory, f))]
+                  + [os.path.join(spk.TAILS_DIR, f) for f in os.listdir(os.path.join(directory, spk.TAILS_DIR))])
+
+
 def seg(start: float, end: float, text: str = "words") -> spk.Segment:
     return spk.Segment(start, end, text)
 
@@ -770,7 +782,7 @@ class TestReplyClips(unittest.TestCase):
     def save(self, store, audio, segments, label=spk.OWNER, skip=0.0):
         return store.save(audio, segments, skip_seconds=skip, call="b:1", label=label, authenticated=False, verified=True,
                           checks=[{"kind": "chunk", "seconds": 2.0, "score": 0.95, "threshold": 0.925, "passed": True}],
-                          text="hi Angie")
+                          text="hi Angie", vad=quiet_vad(audio))
 
     def test_keeps_the_speech_span_and_its_scores(self):
         store = self.open()
@@ -803,7 +815,7 @@ class TestReplyClips(unittest.TestCase):
         self.save(store, np.zeros(RATE, np.float32), [seg(0, 1)])
         with self.assertRaisesRegex(ValueError, "bigger than"):
             self.save(store, np.zeros(400 * RATE, np.float32), [seg(0, 400)])
-        self.assertEqual(len(os.listdir(self.dir)), 2)
+        self.assertEqual(len(files_under(self.dir)), 3)   # the first entry: clip, sidecar, tail
 
     def test_a_failed_removal_keeps_the_old_clip_counted(self):
         store = self.open()
@@ -815,27 +827,30 @@ class TestReplyClips(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "removing the old clip"):
                 self.save(store, audio, [seg(0, 60)])
         self.assertEqual(len(store._index), before + 1)
-        self.assertEqual(sum(os.path.getsize(os.path.join(self.dir, f)) for f in os.listdir(self.dir)), store.total_bytes())
+        self.assertEqual(sum(os.path.getsize(os.path.join(self.dir, f)) for f in files_under(self.dir)), store.total_bytes())
 
     def test_leftover_tmp_files_are_removed_at_start(self):
         open(os.path.join(self.dir, "x.wav.tmp"), "wb").close()
+        os.makedirs(os.path.join(self.dir, spk.TAILS_DIR))
+        open(os.path.join(self.dir, spk.TAILS_DIR, "x.wav.tmp"), "wb").close()
         self.open()
-        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(files_under(self.dir), [])
 
     def test_no_words_keeps_nothing(self):
         store = self.open()
         self.assertIsNone(self.save(store, np.zeros(RATE, np.float32), [seg(0, 1, " ")]))
-        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(files_under(self.dir), [])
 
     def test_the_oldest_are_removed_past_the_cap(self):
         store = self.open()
         audio = np.zeros(60 * RATE, np.float32)        # 1.92 MB a clip
         names = [self.save(store, audio, [seg(0, 60)])["clip"] for _ in range(8)]
         self.assertLessEqual(store.total_bytes(), spk.CLIP_MIN_MAX_BYTES)
-        on_disk = sorted({f.rsplit(".", 1)[0] for f in os.listdir(self.dir)})
+        on_disk = sorted({os.path.basename(f).rsplit(".", 1)[0] for f in files_under(self.dir)})
         self.assertEqual(on_disk, names[-len(on_disk):])
         self.assertLess(len(on_disk), 8)
-        self.assertEqual(sum(os.path.getsize(os.path.join(self.dir, f)) for f in os.listdir(self.dir)), store.total_bytes())
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, spk.TAILS_DIR))), [n + ".wav" for n in on_disk])
+        self.assertEqual(sum(os.path.getsize(os.path.join(self.dir, f)) for f in files_under(self.dir)), store.total_bytes())
 
     def test_reopen_counts_what_is_there_and_prunes_to_a_smaller_cap(self):
         store = self.open()
@@ -845,7 +860,7 @@ class TestReplyClips(unittest.TestCase):
         again = self.open()
         self.assertEqual(again.total_bytes(), store.total_bytes())
         self.assertEqual(again.save(audio, [seg(0, 60)], skip_seconds=0.0, call="b:2", label=spk.OTHER, authenticated=False,
-                                    verified=False, checks=[], text="x")["clips"], 5)
+                                    verified=False, checks=[], text="x", vad=quiet_vad(audio))["clips"], 5)
 
     def test_a_cap_too_small_is_refused(self):
         with self.assertRaisesRegex(ValueError, "at least"):
@@ -856,8 +871,58 @@ class TestReplyClips(unittest.TestCase):
         with mock.patch("json.dump", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 self.save(store, np.zeros(RATE, np.float32), [seg(0, 1)])
-        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(files_under(self.dir), [])
         self.assertEqual(store.total_bytes(), 0)
+
+    def test_keeps_the_tail_after_his_last_word_with_the_vad_timeline(self):
+        # docs/DESIGN_TURN_TAKING.md 4.5: 3 s of words, then 2.048 s to the end of the capture,
+        # where the VAD said speech for 4 blocks, held for 2, then quiet.
+        store = self.open()
+        block = tg.VAD_BLOCK
+        audio = np.concatenate([np.full(3 * RATE, 0.25, np.float32), np.full(64 * block, 0.1, np.float32)])
+        words_end = 3 * RATE   # 93.75 blocks: the tail starts inside block 93
+        probs = np.zeros(len(audio) // block, np.float32)
+        probs[93:97] = 0.9
+        probs[97:99] = 0.4
+        probs[99:] = 0.05
+        kept = store.save(audio, [seg(0.0, 3.0, "hi Angie")], skip_seconds=0.0, call="b:1", label=spk.OWNER,
+                          authenticated=False, verified=True, checks=[], text="hi Angie",
+                          vad=spk.VadTrace(probs, block, tg.VAD_THRESHOLD, tg.VAD_END_THRESHOLD))
+        tail_seconds = round((len(audio) - words_end) / RATE, 3)
+        self.assertEqual(kept["tail_seconds"], tail_seconds)
+        ms = lambda i: round((i * block - words_end) / RATE * 1000)
+        timeline = [["speech", 0, ms(97)], ["hold", ms(97), ms(99)], ["quiet", ms(99), ms(len(probs))]]
+        self.assertEqual(kept["tail_vad"], timeline)
+        with wave.open(os.path.join(self.dir, spk.TAILS_DIR, kept["clip"] + ".wav")) as w:
+            self.assertEqual((w.getframerate(), w.getnframes()), (RATE, len(audio) - words_end))
+            pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+        self.assertTrue(np.all(pcm == int(0.1 * 32767)))   # only the audio after his last word
+        with open(os.path.join(self.dir, kept["clip"] + ".json")) as f:
+            tail = json.load(f)["tail"]
+        self.assertEqual(tail["file"], f"{spk.TAILS_DIR}/{kept['clip']}.wav")
+        self.assertEqual((tail["seconds"], tail["vad"], tail["vad_block"]), (tail_seconds, timeline, block))
+        self.assertEqual(len(tail["vad_probs"]), len(probs) - 93)
+        self.assertEqual(tail["vad_probs"][:5], [0.9, 0.9, 0.9, 0.9, 0.4])
+        self.assertEqual(store.total_bytes(), sum(os.path.getsize(os.path.join(self.dir, f)) for f in files_under(self.dir)))
+        self.assertEqual(spk.timeline_text(timeline),
+                         f"speech 0-{ms(97)} ms, hold {ms(97)}-{ms(99)} ms, quiet {ms(99)}-{ms(len(probs))} ms")
+
+    def test_a_vad_trace_that_does_not_cover_the_audio_is_refused(self):
+        store = self.open()
+        audio = np.zeros(RATE, np.float32)
+        short = spk.VadTrace(np.zeros(len(audio) // tg.VAD_BLOCK - 1, np.float32), tg.VAD_BLOCK, 0.5, 0.35)
+        with self.assertRaisesRegex(ValueError, "VAD probabilities"):
+            store.save(audio, [seg(0, 1)], skip_seconds=0.0, call="b:1", label=spk.OWNER, authenticated=False,
+                       verified=True, checks=[], text="x", vad=short)
+        self.assertEqual(files_under(self.dir), [])
+
+    def test_reopen_counts_a_tail_whose_clip_is_gone(self):
+        store = self.open()
+        kept = self.save(store, np.zeros(2 * RATE, np.float32), [seg(0, 1)])
+        os.unlink(os.path.join(self.dir, kept["clip"] + ".wav"))
+        os.unlink(os.path.join(self.dir, kept["clip"] + ".json"))
+        again = self.open()
+        self.assertEqual(again.total_bytes(), os.path.getsize(os.path.join(self.dir, spk.TAILS_DIR, kept["clip"] + ".wav")))
 
     def test_settings_and_compose_name_the_store(self):
         for name in ("SPEAK_REPLY_CLIPS_DIR", "SPEAK_REPLY_CLIPS_MAX_MB"):
@@ -895,7 +960,7 @@ class TestEnrolClips(unittest.TestCase):
                 segments.append(seg(t, t + s))
             t += s
         kept = self.store.save(audio, segments, skip_seconds=0.5, call=call, label=spk.OWNER, authenticated=False,
-                               verified=False, checks=[], text="words")
+                               verified=False, checks=[], text="words", vad=quiet_vad(audio))
         return os.path.join(self.dir, kept["clip"] + ".wav")
 
     def test_read_clip_gives_the_audio_and_segments_back(self):
@@ -1011,6 +1076,19 @@ class TestServiceLabels(FloorServiceCase):
         self.assertEqual(side["label"], spk.OWNER)
         # each check names the print it was scored against (calibrate_replies reads it; 12.11)
         self.assertEqual({c["print"] for c in side["checks"]}, {"healthy"})
+
+    def test_each_reply_keeps_its_tail_and_logs_the_vad_timeline(self):
+        # docs/DESIGN_TURN_TAKING.md 4.5: the link's per-block VAD reaches the clip's tail
+        self.svc.clips = temp_clips()
+        # his words end 2 s into the fake link's 3 s capture: 1 s of tail
+        self.svc.engines.transcribe_timed = lambda audio: [(0.0, 2.0, HEARD)]
+        with self.assertLogs("speak.daemon", "INFO") as logs:
+            self.svc.listen(self.req(), 120, 2.0, 45)
+        (_e, fields), = [(e, f) for e, f in self.link.events if e == spk.CLIP_EVENT]
+        self.assertTrue(os.path.exists(os.path.join(self.svc.clips.directory, spk.TAILS_DIR, fields["clip"] + ".wav")))
+        self.assertEqual(fields["tail_vad"][0][0], spk.TAIL_QUIET)   # the fake link's blocks are all quiet
+        self.assertEqual(fields["tail_seconds"], 1.0)
+        self.assertTrue(any("reply tail:" in m and "VAD quiet 0-" in m for m in logs.output), logs.output)
 
     def test_a_failed_clip_still_returns_the_labelled_reply(self):
         self.svc.clips = mock.Mock(save=mock.Mock(side_effect=OSError("disk full")))

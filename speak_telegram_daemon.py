@@ -94,6 +94,12 @@ from speak_engines import (SPEAKER_MODEL, SPEAKER_REVISION, STT_RATE, TTS_RATE, 
 from speak_personas import PersonaStore
 from speak_tone import chime_pcm, cue_pcm, switch_pcm
 
+
+def ear_open_pcm() -> np.ndarray:
+    """The ear-open beep (TTS_RATE): before every capture, and when a turn the model ended
+    continues (DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.4)."""
+    return cue_pcm(880.0, 0.5, 0.5, 0.2)
+
 log = logging.getLogger("speak.daemon")
 
 LOG_FORMAT = "%(asctime)s %(name)s %(levelname)s %(message)s"
@@ -829,12 +835,14 @@ class SpeakService:
         """Before a voiced op plays anything: did the owner's turn, which the turn model ended,
         continue (his speech started again within the silence rule's window)? Only the session
         whose listen it was can continue it; for any other session the continuation is dropped
-        unread, as today's ear would have closed. True: nothing is played, and the op hears the
-        rest of his turn with resume=True."""
+        unread, as today's ear would have closed. True: the link has queued the ear-open beep
+        (design 4.4), the op plays nothing of its own, and it hears the rest of his turn with
+        resume=True."""
         key = self.key(self.link.info()["generation"])
         own = (self._turn is not None and self._turn[0] == key
                and self._turn[1].session_id == sess.speaker.session_id)
-        return self.guard_call(sess, tool, lambda: self.link.resolve_continuation(tool, own=own))
+        return self.guard_call(sess, tool, lambda: self.link.resolve_continuation(tool, own=own, cue=ear_open_pcm(),
+                                                                                cue_rate=TTS_RATE))
 
     def _continued_reply(self, sess: Session, tool: str, text: str, max_seconds: float, silence_seconds: float,
                          start_timeout_seconds: float, reply: dict) -> dict:
@@ -1053,9 +1061,9 @@ class SpeakService:
         """The ear-open beep, the capture and Whisper: (audio, Whisper's segments, the words).
         Nobody spoke: the low cue and NoSpeech. Speech with no words raises. `turn`: the model
         end of turn, None for a capture that is not a turn (the enrolment); `resume`: the rest of
-        a continued turn, with no beep (design 4.3)."""
+        a continued turn, whose beep resolve_continuation queued (design 4.3, 4.4)."""
         audio = self.link.record(max_seconds, silence_seconds, start_timeout_seconds,
-                                 None if resume else cue_pcm(880.0, 0.5, 0.5, 0.2), TTS_RATE,
+                                 None if resume else ear_open_pcm(), TTS_RATE,
                                  turn=turn, resume=resume)
         if audio is tg.TIMEOUT:
             self._cue(330.0)
@@ -1086,6 +1094,7 @@ class SpeakService:
         `resume` hears the rest of a continued one (4.3)."""
         audio, segments, text = self._capture(max_seconds, silence_seconds, start_timeout_seconds,
                                               turn=self.end_of_turn, resume=resume)
+        vad_probs = self.link.last_capture_vad()   # per VAD block of `audio`: the tail diagnostic (design 4.5)
         try:
             # Queued, not waited for (design 14.8): the speaker check runs while it plays.
             self._after_capture(lambda: self.link.queue_cue(chime_pcm(), TTS_RATE))   # captured
@@ -1113,7 +1122,7 @@ class SpeakService:
             text, mood_fields = self._read_mood(call, audio, segments, labelled.text, labelled.label)
             self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
                                    verified=verified, checks=list(labelled.checks), **mood_fields)
-            self._keep_clip(call, audio, segments, text, labelled, authenticated, verified, mood_fields)
+            self._keep_clip(call, audio, vad_probs, segments, text, labelled, authenticated, verified, mood_fields)
             self._learn_voice(call, audio, segments)
             return text
         finally:
@@ -1151,21 +1160,26 @@ class SpeakService:
                 self.link.record_event(mood.MOOD_TURN_FAILED_EVENT, call=call, error=f"{type(e).__name__}: {e}")
         return with_line, {**reply_mood.fields(), "mood_ms": mood_ms}
 
-    def _keep_clip(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str,
+    def _keep_clip(self, call: str, audio: np.ndarray, vad_probs: np.ndarray, segments: list[spk.Segment], text: str,
                    labelled: spk.Labelled, authenticated: bool, verified: bool, mood_fields: dict) -> None:
         """The reply's audio and its scores, kept for recalibrating ACCEPT (DECISION (Frank,
-        2026-12-02), design 12.8). The label is already decided: a failed write is logged and
-        recorded as CLIP_FAILED_EVENT, and the transcript is returned as labelled."""
+        2026-12-02), design 12.8), with the capture's tail after his last word and the VAD's
+        timeline over it (docs/DESIGN_TURN_TAKING.md 4.5). The label is already decided: a
+        failed write is logged and recorded as CLIP_FAILED_EVENT, and the transcript is returned
+        as labelled."""
         try:
             kept = self.clips.save(audio, segments, skip_seconds=tg.PRE_ROLL_SECONDS, call=call, label=labelled.label, authenticated=authenticated,
-                                   verified=verified, checks=labelled.checks, text=text, mood=mood_fields)
+                                   verified=verified, checks=labelled.checks, text=text, mood=mood_fields,
+                                   vad=spk.VadTrace(vad_probs, tg.VAD_BLOCK, tg.VAD_THRESHOLD, tg.VAD_END_THRESHOLD))
         except Exception as e:
             log.exception("reply clips: keeping this reply's audio failed")
             self.link.record_event(spk.CLIP_FAILED_EVENT, call=call, error=f"{type(e).__name__}: {e}")
             return
         if kept is not None:
+            tail = kept.pop("tail_vad")
             log.info("reply clips: kept %s", kept)
-            self.link.record_event(spk.CLIP_EVENT, call=call, **kept)
+            log.info("reply tail: %.2fs after his last word, VAD %s", kept["tail_seconds"], spk.timeline_text(tail))
+            self.link.record_event(spk.CLIP_EVENT, call=call, **kept, tail_vad=tail)
 
     def _learn_voice(self, call: str, audio: np.ndarray, segments: list[spk.Segment]) -> None:
         """Passive enrolment (owner decision 2026-12-02, docs/DESIGN_REMOTE_DAEMON.md 12.6): every
@@ -1266,7 +1280,7 @@ class SpeakService:
 
     def listen(self, sess: Session, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> dict:
         self.require_call(sess, "listen")
-        resume = self._continued(sess, "listen")   # the rest of his turn, with no beep (design 4.3)
+        resume = self._continued(sess, "listen")   # the rest of his turn; resolving it queued the ear-open beep (design 4.4)
         self._take_turn(sess, "listen")
         return {"text": self.guard_call(sess, "listen", lambda: self._listen(
             max_seconds, silence_seconds, start_timeout_seconds, resume=resume))}

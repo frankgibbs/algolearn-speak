@@ -776,6 +776,44 @@ class VoiceprintStore:
 CLIP_EVENT = "reply_clip_saved"           # call_debug: one reply's audio kept for recalibration
 CLIP_FAILED_EVENT = "reply_clip_failed"   # call_debug: keeping it failed; the reply was labelled as usual
 CLIP_MIN_MAX_BYTES = 10 * 1024 * 1024     # a cap under this would prune a long reply as soon as it is written
+TAILS_DIR = "tails"                       # each clip's tail WAV, <dir>/tails/<name>.wav (docs/DESIGN_TURN_TAKING.md 4.5)
+TAIL_SPEECH, TAIL_HOLD, TAIL_QUIET = "speech", "hold", "quiet"   # the VAD's state over one block of the tail
+
+
+@dataclasses.dataclass(frozen=True)
+class VadTrace:
+    """The capture VAD's speech probability per block (docs/DESIGN_TURN_TAKING.md 4.5): probs[i]
+    covers samples [i * block, (i + 1) * block) of the capture. A block at or above `threshold`
+    is speech (it starts speech and resets a silence); under `end_threshold` it is quiet (it
+    starts or continues the silence that ends the capture); between them it holds (Silero's
+    VADIterator neither starts nor resets a silence there)."""
+    probs: np.ndarray
+    block: int
+    threshold: float
+    end_threshold: float
+
+    def state(self, p: float) -> str:
+        return TAIL_SPEECH if p >= self.threshold else TAIL_QUIET if p < self.end_threshold else TAIL_HOLD
+
+    def timeline(self, start: int) -> list[list]:
+        """The VAD's runs from sample `start` of the capture to its end: [state, from_ms, to_ms],
+        in ms from `start`. The first block may begin before `start`; its run is counted from 0."""
+        first = start // self.block
+        runs: list[list] = []
+        for i in range(first, len(self.probs)):
+            state = self.state(float(self.probs[i]))
+            a = max(0, round((i * self.block - start) / RATE * 1000))
+            b = round(((i + 1) * self.block - start) / RATE * 1000)
+            if runs and runs[-1][0] == state:
+                runs[-1][2] = b
+            else:
+                runs.append([state, a, b])
+        return runs
+
+
+def timeline_text(runs: Sequence[Sequence]) -> str:
+    """A tail timeline for the log: "speech 0-420 ms, hold 420-610 ms, quiet 610-2620 ms"."""
+    return ", ".join(f"{state} {a}-{b} ms" for state, a, b in runs) if runs else "no blocks"
 
 
 class ReplyClips:
@@ -786,27 +824,33 @@ class ReplyClips:
     of its last, as 16 kHz mono 16-bit WAV. The capture holds only incoming call audio; ours is
     never mixed in. Beside it, <name>.json: the label, the checks with their scores and thresholds,
     the call, authenticated, verified, the words, and the segments in seconds from the clip's
-    start. The clips and sidecars together stay under `max_bytes`: after each write the oldest
-    pairs are removed. Not thread-safe by itself; the daemon calls it with the audio lock held."""
+    start. And the tail (docs/DESIGN_TURN_TAKING.md 4.5): the capture from the end of his last
+    word to the end of the capture, as tails/<name>.wav, with the VAD's per-block probabilities
+    and speech/hold/quiet timeline over it in the sidecar's "tail". A clip's WAV, sidecar and tail
+    together are one entry; all entries stay under `max_bytes`: after each write the oldest are
+    removed. Not thread-safe by itself; the daemon calls it with the audio lock held."""
 
     def __init__(self, directory: str, max_bytes: int, tz: datetime.tzinfo,
                  index: list[tuple[str, int]]) -> None:
         self.directory = directory
         self.max_bytes = max_bytes
         self.tz = tz
-        self._index = index                       # (name, bytes of the pair), oldest first
+        self._index = index                       # (name, bytes of the entry: clip, tail and sidecar), oldest first
         self._seq = 0
 
     @classmethod
     def open(cls, directory: str, max_bytes: int, tz: datetime.tzinfo) -> "ReplyClips":
         if max_bytes < CLIP_MIN_MAX_BYTES:
             raise ValueError(f"the reply clip cap is {max_bytes} bytes; it must be at least {CLIP_MIN_MAX_BYTES}")
-        os.makedirs(directory, exist_ok=True)
-        for f in os.listdir(directory):
-            if f.endswith(".tmp"):          # a write cut short by a crash
-                os.unlink(os.path.join(directory, f))
+        tails = os.path.join(directory, TAILS_DIR)
+        os.makedirs(tails, exist_ok=True)
+        for d in (directory, tails):
+            for f in os.listdir(d):
+                if f.endswith(".tmp"):          # a write cut short by a crash
+                    os.unlink(os.path.join(d, f))
         names = sorted({f[:-len(".wav")] for f in os.listdir(directory) if f.endswith(".wav")}
-                       | {f[:-len(".json")] for f in os.listdir(directory) if f.endswith(".json")})
+                       | {f[:-len(".json")] for f in os.listdir(directory) if f.endswith(".json")}
+                       | {f[:-len(".wav")] for f in os.listdir(tails) if f.endswith(".wav")})
         store = cls(directory, max_bytes, tz, [(n, store_size(directory, n)) for n in names])
         store._prune()
         log.info("reply clips: %d in %s, %.1f MB of a %.0f MB cap", len(store._index), directory,
@@ -818,11 +862,15 @@ class ReplyClips:
 
     def save(self, audio: np.ndarray, segments: Sequence[Segment], *, skip_seconds: float, call: str, label: str,
              authenticated: bool, verified: bool, checks: Sequence[dict], text: str,
-             mood: dict | None = None) -> dict | None:
-        """Keep one reply. None when Whisper found no words after `skip_seconds` (nothing to
-        keep). `mood` (the input mood fields, design 13.3) is written into the sidecar as given.
-        Raises on a clip bigger than the cap (nothing written), on a failed write (no
-        partial pair left) and on a failed prune (the clip is kept and still counted)."""
+             vad: VadTrace, mood: dict | None = None) -> dict | None:
+        """Keep one reply and its tail. None when Whisper found no words after `skip_seconds`
+        (nothing to keep). `vad`: the capture VAD's per-block probabilities over `audio`.
+        `mood` (the input mood fields, design 13.3) is written into the sidecar as given.
+        Raises on a `vad` that does not cover `audio` block for block, on a clip bigger than the
+        cap (nothing written), on a failed write (no partial entry left) and on a failed prune
+        (the clip is kept and still counted)."""
+        if len(vad.probs) != len(audio) // vad.block:
+            raise ValueError(f"{len(vad.probs)} VAD probabilities for {len(audio)} samples in blocks of {vad.block}")
         seconds = len(audio) / RATE
         spans = [(max(skip_seconds, s.start), min(seconds, s.end), s.text) for s in segments if s.text.strip()]
         spans = [(a, b, t) for a, b, t in spans if b > a]
@@ -830,8 +878,9 @@ class ReplyClips:
             return None
         start, end = min(a for a, _b, _t in spans), max(b for _a, b, _t in spans)
         clip = audio[int(start * RATE):int(end * RATE)]
-        if len(clip) * 2 + 4096 > self.max_bytes:
-            raise ValueError(f"a {len(clip) / RATE:.0f}s clip is bigger than the {self.max_bytes} byte cap; not kept")
+        tail = audio[int(end * RATE):]   # from the end of his last word to the end of the capture
+        if (len(clip) + len(tail)) * 2 + 4096 > self.max_bytes:
+            raise ValueError(f"a {len(clip) / RATE:.0f}s clip with its {len(tail) / RATE:.0f}s tail is bigger than the {self.max_bytes} byte cap; not kept")
         now = datetime.datetime.now(self.tz)
         self._seq += 1
         name = f"{now.astimezone(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{self._seq:04d}"   # UTC: sorts in time order
@@ -839,36 +888,41 @@ class ReplyClips:
                    "authenticated": authenticated, "verified": verified, "checks": list(checks),
                    "text": text, "seconds": round(len(clip) / RATE, 3), "rate": RATE,
                    "segments": [{"start": round(a - start, 3), "end": round(b - start, 3), "text": t}
-                                for a, b, t in spans]}
+                                for a, b, t in spans],
+                   "tail": {"file": f"{TAILS_DIR}/{name}.wav", "seconds": round(len(tail) / RATE, 3),
+                            "vad_block": vad.block, "vad_threshold": vad.threshold,
+                            "vad_end_threshold": vad.end_threshold,
+                            "vad": vad.timeline(int(end * RATE)),
+                            # the blocks from the one holding the tail's first sample
+                            "vad_probs": [round(float(p), 3) for p in vad.probs[int(end * RATE) // vad.block:]]}}
         if mood is not None:
             sidecar.update(mood)
-        pcm = (np.clip(clip, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
-        wav_path, json_path = self._paths(name)
+        wav_path, json_path, tail_path = self._paths(name)
         try:
-            with wave.open(wav_path + ".tmp", "wb") as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(RATE)
-                w.writeframes(pcm)
+            _write_wav(wav_path + ".tmp", clip)
+            _write_wav(tail_path + ".tmp", tail)
             with open(json_path + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(sidecar, f, ensure_ascii=False, allow_nan=False)
             os.replace(json_path + ".tmp", json_path)
+            os.replace(tail_path + ".tmp", tail_path)
             os.replace(wav_path + ".tmp", wav_path)
         except BaseException:
-            for p in (wav_path, json_path, wav_path + ".tmp", json_path + ".tmp"):
-                if os.path.exists(p):
-                    os.unlink(p)
+            for p in (wav_path, json_path, tail_path):
+                for q in (p, p + ".tmp"):
+                    if os.path.exists(q):
+                        os.unlink(q)
             raise
         self._index.append((name, store_size(self.directory, name)))
         pruned = self._prune()
-        return {"clip": name, "seconds": sidecar["seconds"], "pruned": pruned,
+        return {"clip": name, "seconds": sidecar["seconds"], "tail_seconds": sidecar["tail"]["seconds"],
+                "tail_vad": sidecar["tail"]["vad"], "pruned": pruned,
                 "clips": len(self._index), "mb": round(self.total_bytes() / 1e6, 1)}
 
-    def _paths(self, name: str) -> tuple[str, str]:
-        return os.path.join(self.directory, name + ".wav"), os.path.join(self.directory, name + ".json")
+    def _paths(self, name: str) -> tuple[str, str, str]:
+        return _entry_paths(self.directory, name)
 
     def _prune(self) -> int:
-        """Removes the oldest pairs until the total is at most max_bytes; how many were removed."""
+        """Removes the oldest entries (clip, tail, sidecar) until the total is at most max_bytes; how many were removed."""
         pruned = 0
         while self._index and self.total_bytes() > self.max_bytes:
             name = self._index[0][0]
@@ -876,7 +930,7 @@ class ReplyClips:
                 for p in self._paths(name):
                     if os.path.exists(p):
                         os.unlink(p)
-            except OSError as e:     # what is left of the pair stays counted, so the cap is not lost
+            except OSError as e:     # what is left of the entry stays counted, so the cap is not lost
                 self._index[0] = (name, store_size(self.directory, name))
                 raise RuntimeError(f"removing the old clip {name} failed after {pruned} were removed: {e}") from e
             self._index.pop(0)
@@ -884,10 +938,23 @@ class ReplyClips:
         return pruned
 
 
+def _entry_paths(directory: str, name: str) -> tuple[str, str, str]:
+    """One entry's clip WAV, sidecar and tail WAV."""
+    return (os.path.join(directory, name + ".wav"), os.path.join(directory, name + ".json"),
+            os.path.join(directory, TAILS_DIR, name + ".wav"))
+
+
+def _write_wav(path: str, audio: np.ndarray) -> None:
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes((np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+
+
 def store_size(directory: str, name: str) -> int:
-    """Bytes of one clip's WAV and sidecar (either may be missing)."""
-    return sum(os.path.getsize(p) for p in (os.path.join(directory, name + ext) for ext in (".wav", ".json"))
-               if os.path.exists(p))
+    """Bytes of one entry: the clip's WAV, its sidecar and its tail WAV (any may be missing)."""
+    return sum(os.path.getsize(p) for p in _entry_paths(directory, name) if os.path.exists(p))
 
 
 # ------------------------------------------------------------------ enrolment from saved clips (12.9)

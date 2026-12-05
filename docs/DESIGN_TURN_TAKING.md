@@ -1,6 +1,8 @@
 # Turn taking: a model end of turn
 
-Status 2026-12-05: the end of turn and its continuation (section 4) are built.
+Status 2026-12-05: the end of turn and its continuation (section 4) are built,
+with the ear-open beep on a continuation (4.4) and the kept tail after his last
+word (4.5).
 Barge-in (section 5) is deferred by Frank's decision. The extended rule for
 the overstay (section 3.5) was measured offline and is not built.
 
@@ -309,9 +311,9 @@ authenticated "Frank" set):
 
 - 14 of the 30 calls have a reply with the ear open over 3 s.
 - Every capture line reads "ended after 2.02s of silence": the long waits are
-  the VAD holding on after the last word, not the silence rule. The audio
-  after his last word is not kept, so what held the VAD cannot be heard
-  afterwards.
+  the VAD holding on after the last word, not the silence rule. At the time
+  of this measurement the audio after his last word was not kept, so what
+  held the VAD could not be heard afterwards; section 4.5 now keeps it.
 - The overstay replies are not the noisy ones: their calls' median noise floor
   is -60 dBFS against -45 dBFS for the rest.
 - The p50 overstay of 0.24 s is mostly the VAD's own `speech_pad_ms` of 0.3 s.
@@ -465,6 +467,82 @@ measurements):
 - Claude may act on the partial instruction before that next op arrives.
 - The captured chime plays at the false end, while he is still mid-thought.
 
+### 4.4 The ear-open beep on a continuation
+
+**DECISION (Frank, 2026-12-05, call).** His cue that he has been cut off is
+the "heard you" chime. When he keeps talking through it and the daemon
+catches the continuation (4.3), the daemon tells him the ear is open again by
+playing the existing ear-open beep: the same high beep (880 Hz, 0.2 s,
+`ear_open_pcm` in speak_telegram_daemon.py) that already means "listening". No
+new sound. What he hears on a wrong early end: chime, he keeps talking, beep.
+
+**Mechanism.** `resolve_continuation` takes the cue from the daemon. On a
+speech start within the window, after setting the carried frames, it queues
+the beep with `_queue_cue` (the same path as the chime) and records
+`turn_continued` with `ear_open_beep_ms`. It does not wait for the beep to
+finish. `_listen_after_interrupt` then captures without a beep of its own, as
+before.
+
+**Why the beep cannot be taken for his speech or end his capture** (from the
+code):
+- `_queue_cue` does not empty `_incoming` and `_listening` stays set, so his
+  frames keep queueing while the beep plays.
+- The resumed capture starts on the carried frames, which hold his speech
+  start, so it is already in speech. An echo of the beep could only read as
+  more speech: it could lengthen the capture, never start or end one.
+- Silero's probability on the beep itself, measured in the venv through the
+  16 kHz VAD at gain 1.0, 0.3 and 0.1: at most 0.013, against the 0.5
+  threshold.
+- Not covered: unlike an ordinary `record`, which empties the queue after its
+  cue, the resumed capture keeps whatever echo of the beep returns from his
+  phone, and that audio goes on to Whisper, the speaker label, mood and the
+  kept clip. The phone's echo cancellation should remove it; whether it does
+  is not measured. A tail or kept clip of a continued turn is where to hear it.
+
+**Exactly once.** Only the speech-start branch of `resolve_continuation`
+queues it, and that branch clears the continuation, so a second op finds none.
+A dropped continuation plays no beep. Tests: `TestEndOfTurn` in
+tests/test_speak_telegram.py (one 0.2 s beep, his words during it kept, none
+on a second resolve or a drop) and `TestContinuedTurn` in tests/test_hold.py.
+
+**When it plays (a consequence of 4.3, not a measurement).** The beep plays
+when the continuation is resolved, which is when Claude's next voiced op
+arrives, not the instant he resumes. On the call of 2026-12-05 12:26 the next
+ops arrived 8.4 s and 3.6 s after the two model ends. `turn_continued` carries
+`detected_ms`, from the start of the silence to the beep, so the live delay
+is measured.
+
+### 4.5 The tail after his last word (diagnostic)
+
+Section 3.5 found the ear open more than 3 s after his last word on about 10%
+of replies, with the VAD still reporting speech. To make the cause audible,
+every kept reply clip also keeps its tail. This changes nothing about how a
+turn ends.
+
+- **What is kept.** The capture's audio from the end of his last transcribed
+  word (the last Whisper segment's end, word timestamps) to the end of the
+  capture, as `tails/<clip>.wav` (16 kHz mono 16-bit) in the reply clips
+  directory. The subdirectory keeps the tails out of tools that read `*.wav`
+  in the clips directory.
+- **The VAD trace.** The link keeps Silero's probability for every 32 ms block
+  of the capture (`last_capture_vad`, trimmed with the audio to the
+  pre-roll). Over the tail, each block is `speech` (p at or above 0.5),
+  `hold` (between 0.35, the VAD's end threshold, and 0.5: it neither starts
+  nor ends speech) or `quiet` (under 0.35). Consecutive blocks are joined into
+  runs.
+- **Sidecar.** The clip's .json gains `tail`: `file`, `seconds`, `vad_block`,
+  `vad_threshold`, `vad_end_threshold`, `vad` (the runs as `[state, from_ms,
+  to_ms]`) and `vad_probs` (per block, 3 decimals).
+- **Log.** Per capture, logger `speak.daemon`: `reply tail: Xs after his last
+  word, VAD speech 0-420 ms, hold 420-610 ms, quiet 610-2620 ms`. The
+  `reply_clip_saved` event carries `tail_seconds` and `tail_vad`.
+- **Retention.** The same `ReplyClips` store and its one 500 MB cap: a tail
+  counts toward the cap and is pruned with its clip, oldest first.
+- **Size.** 32 KB per second of tail. At the 3.5 median of about 2.3 s of ear
+  open after his last word (the tail adds the VAD's trailing speech to the 2 s
+  silence) and about 250 replies a day, that is about 19 MB a day, so the
+  shared cap holds a few days fewer of clips than before.
+
 ## 5. Barge-in: deferred
 
 **DECISION (Frank, 2026-12-05, call): speech barge-in is not built.** Playback
@@ -516,9 +594,10 @@ reaches Loki. Words are in an event only while debug is on
 | Event | Fields | What it verifies |
 |---|---|---|
 | `end_of_turn` (each silence that reached the beat) | `p`, `beat_ms`, `threshold`, `decision` (`end` or `wait`), `infer_ms`, `speech_ms` | Live score distribution and model latency |
-| `turn_continued` (a continuation's speech start) | `gap_ms` (from `t_quiet`), `op` (the op that resolved it) | **The live false-end rate**: `turn_continued` / `end_of_turn` with `decision: end`. Offline: 2.1% of replies |
+| `turn_continued` (a continuation's speech start) | `gap_ms` (from `t_quiet`), `op` (the op that resolved it), `ear_open_beep_ms` (the beep queued, 4.4), `detected_ms` (from `t_quiet` to the beep) | **The live false-end rate**: `turn_continued` / `end_of_turn` with `decision: end`. Offline: 2.1% of replies |
 | `continuation_dropped` | `waited_ms` (time the op waited for the window), `op`, `own`, `reason`: `no_speech`, `other_session`, `call_ended` (the call ended with it open), or `op_failed` (the op that resolved a continued turn failed before hearing it; the next op drops it) | That playback waited for the window; how often another session's op dropped one. With `turn_continued`, every model end is accounted for |
 | `end_of_turn` with `decision: error` | `error`, `beat_ms` | A scorer failure; the op fails with it |
+| `reply_clip_saved` (existing) | adds `tail_seconds` and `tail_vad` (4.5) | What held the ear open after his last word |
 
 Log lines (speak_telegram.py, logger `speak.telegram`):
 - `capture: Xs of speech, first speech Ys after the ear opened, ended by the
@@ -528,8 +607,9 @@ Log lines (speak_telegram.py, logger `speak.telegram`):
   low score; the turn goes on to the silence rule.
 - `capture: ... ended after Zs of silence (silence_seconds S)`: the silence
   rule, worded as before.
-- `end of turn: his speech continued Gs after the silence began; OP hears the
-  rest and plays nothing` and `end of turn: no speech within 2.0s of the
+- `end of turn: his speech continued Gs after the silence began; detected Ds
+  after it, the ear-open beep (N ms) queued; OP hears the rest and plays
+  nothing` and `end of turn: no speech within 2.0s of the
   silence; OP runs (waited N ms)`.
 - At startup: `end-of-turn model SPEC loaded from PATH; warm-up p P in N ms`
   and the engines-ready line with `turn=SPEC on the CPU`.

@@ -116,8 +116,11 @@ class FakeLink:
         self.log.append(("stream_done",))
         return tg.PlayOutcome(None, samples, None, samples / rate)
 
-    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
         return False
+
+    def last_capture_vad(self):   # the audio record() returns: 3 s, every block quiet
+        return np.zeros(3 * 16000 // tg.VAD_BLOCK, dtype=np.float32)
 
     def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         self.log.append(("record", len(cue)))

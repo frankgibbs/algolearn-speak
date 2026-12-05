@@ -554,8 +554,11 @@ class ScriptedLink:
         self.clock.t += min(seconds, timeout_s)
         return tg.TIMEOUT if seconds >= timeout_s else result
 
-    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
         return False
+
+    def last_capture_vad(self):   # the audio record() returns: 3 s, every block quiet
+        return np.zeros(3 * 16000 // tg.VAD_BLOCK, dtype=np.float32)
 
     def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         self.log.append(("record", max_seconds, silence_seconds, start_timeout_seconds))
@@ -899,9 +902,11 @@ class ContinuingLink(ScriptedLink):
         super().__init__(log, clock)
         self.continued = True
         self.resolved: list[tuple[str, bool]] = []
+        self.cues: list[tuple[np.ndarray, int]] = []
 
-    def resolve_continuation(self, op, *, own):
+    def resolve_continuation(self, op, *, own, cue, cue_rate):
         self.resolved.append((op, own))
+        self.cues.append((cue, cue_rate))
         out, self.continued = self.continued, False
         return out
 
@@ -947,6 +952,13 @@ class TestContinuedTurn(HoldServiceCase):
         self.assertIn(("record", proto.LISTEN_MAX_SECONDS, proto.LISTEN_SILENCE_SECONDS,
                        proto.LISTEN_START_TIMEOUT_SECONDS), self.log)
         self.assertEqual(self.link.hung_up, 0)
+
+    def test_the_link_is_given_the_ear_open_beep_for_a_continuation(self):
+        # DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.4: the same beep as every ear opening
+        self.svc.listen(self.sess, 30, 1.5, 20)
+        ((cue, rate),) = self.link.cues
+        self.assertEqual(rate, eng.TTS_RATE)
+        np.testing.assert_array_equal(cue, d.ear_open_pcm())
 
     def test_listen_resumes_without_a_cue(self):
         self.assertEqual(self.svc.listen(self.sess, 30, 1.5, 20), {"text": HEARD})

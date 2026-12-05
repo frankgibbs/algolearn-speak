@@ -425,16 +425,42 @@ def preload_silero_vad() -> None:
         _silero_model = load_silero_vad()
 
 
+class _ProbeModel:
+    """The shared Silero model as one VADIterator sees it, keeping the speech probability of the
+    block it scored last (VADIterator computes it in __call__ and does not expose it; the tail
+    diagnostic, docs/DESIGN_TURN_TAKING.md 4.5, records it per block). One per iterator; the
+    model's state calls pass through."""
+
+    def __init__(self, model) -> None:
+        self._model = model
+        self.last: float | None = None
+
+    def __call__(self, x, sr):
+        out = self._model(x, sr)
+        self.last = float(out.item())
+        return out
+
+    def reset_states(self, *args, **kwargs):
+        return self._model.reset_states(*args, **kwargs)
+
+
 class _SileroVad:
     """One VADIterator: called per 32 ms block, it returns Silero's start/end event or None."""
 
-    def __init__(self, it) -> None:
+    def __init__(self, it, probe: _ProbeModel | None = None) -> None:
         self._it = it
+        self._probe = probe
 
     def __call__(self, block: np.ndarray):
         import torch
 
         return self._it(torch.from_numpy(block.copy()), return_seconds=False)
+
+    def prob(self) -> float:
+        """The speech probability of the block it was last called with."""
+        if self._probe is None or self._probe.last is None:
+            raise RuntimeError("no speech probability: the VAD has not scored a block through its probe")
+        return self._probe.last
 
     def silence(self) -> tuple[int, int] | None:
         """The silence after speech that the end event counts (VADIterator.temp_end): (the
@@ -446,14 +472,19 @@ class _SileroVad:
         return int(it.temp_end), int(it.current_sample - it.temp_end)
 
 
+VAD_THRESHOLD = 0.5                       # Silero speech: a block at or above it starts speech, resets a silence
+VAD_END_THRESHOLD = VAD_THRESHOLD - 0.15  # VADIterator's own: under it a block starts or continues the silence
+
+
 def silero_vad_factory(silence_seconds: float) -> _SileroVad:
-    """A Silero VADIterator (threshold 0.5, 16 kHz; model from preload_silero_vad)."""
+    """A Silero VADIterator (threshold VAD_THRESHOLD, 16 kHz; model from preload_silero_vad)."""
     from silero_vad import VADIterator
 
     if _silero_model is None:
         raise RuntimeError("Silero model not loaded: preload_silero_vad() runs in TelegramLink.start()")
-    return _SileroVad(VADIterator(_silero_model, threshold=0.5, sampling_rate=VAD_RATE,
-                                  min_silence_duration_ms=int(silence_seconds * 1000), speech_pad_ms=300))
+    probe = _ProbeModel(_silero_model)
+    return _SileroVad(VADIterator(probe, threshold=VAD_THRESHOLD, sampling_rate=VAD_RATE,
+                                  min_silence_duration_ms=int(silence_seconds * 1000), speech_pad_ms=300), probe)
 
 
 # ------------------------------------------------------------------ voice pulse (case lights)
@@ -600,6 +631,9 @@ class TelegramLink:
         self._continuation: _Continuation | None = None
         self._carried: list[tuple[float, bytes]] | None = None
         self._listen_until: float | None = None
+        # The VAD's speech probability per VAD_BLOCK of the audio the last record() returned (the
+        # tail diagnostic, docs/DESIGN_TURN_TAKING.md 4.5); None before one returned audio.
+        self._capture_vad: np.ndarray | None = None
         self.events = CallEventLog()
         self._incoming_seen = False
         self._call_id: str | None = None
@@ -1661,7 +1695,9 @@ class TelegramLink:
         sooner and then opens a continuation; None for a recording that is not a turn (the
         enrolment). `resume` (4.3): resolve_continuation() found that his speech continued the
         turn; the capture starts on the frames it carried and keeps the queue, and `cue` must be
-        None (the ear never closed)."""
+        None (the ear never closed; resolve_continuation queued the ear-open beep, 4.4).
+        last_capture_vad() then gives the VAD's per-block speech probability over the audio."""
+        self._capture_vad = None
         if resume:
             if cue is not None:
                 raise ValueError("a resumed capture plays no cue: the ear never closed")
@@ -1698,6 +1734,7 @@ class TelegramLink:
         vad = self._vad_factory(silence_seconds)
         feed = _VadFeed(vad)
         blocks: list[np.ndarray] = []
+        probs: list[float] = []         # the VAD's speech probability of each block (design 4.5)
         speaking = False
         fed = 0                         # samples given to the VAD, its own count
         speech_at = 0                   # fed when the start event came
@@ -1725,19 +1762,21 @@ class TelegramLink:
                     recent_bytes -= len(recent.popleft()[1])
             for block, event in (feed.blocks(raw) if raw is not None else ()):
                 blocks.append(block)
+                probs.append(vad.prob())
                 fed += len(block)
                 if event and "start" in event and not speaking:
                     speaking = True
                     speech_at = fed
                     t_speech = t   # arrival time: a continued turn's frames were queued earlier
-                    blocks = blocks[-int(PRE_ROLL_SECONDS * VAD_RATE / VAD_BLOCK):]
+                    keep = int(PRE_ROLL_SECONDS * VAD_RATE / VAD_BLOCK)
+                    blocks, probs = blocks[-keep:], probs[-keep:]
                 if event and "end" in event and speaking:
                     if quiet is None:   # the VAD ended speech outside a silence it reported
                         raise RuntimeError("the VAD ended speech without a silence before it")
                     log.info("capture: %.2fs of speech, first speech %.2fs after the ear opened, ended "
                              "after %.2fs of silence (silence_seconds %.1f)", (quiet[0] - speech_at) / VAD_RATE,
                              speech_at / VAD_RATE, (fed - quiet[0]) / VAD_RATE, silence_seconds)
-                    return np.concatenate(blocks)
+                    return self._captured(blocks, probs)
                 quiet = vad.silence() if speaking else None
                 if (turn is not None and quiet is not None and quiet[0] != scored
                         and quiet[1] >= turn.beat_seconds * VAD_RATE):
@@ -1749,13 +1788,26 @@ class TelegramLink:
                         t_quiet = t - quiet[1] / VAD_RATE
                         self._continuation = _Continuation(t_quiet, silence_seconds, tuple(recent))
                         self._listen_until = t_quiet + silence_seconds + max_seconds   # the queue's bound
-                        return audio
+                        return self._captured(blocks, probs)
             if not speaking and time.monotonic() - t_open > start_timeout_seconds:
                 return TIMEOUT
             # max_seconds counts from the start of speech (owner decision 2026-12-02, design 12.7:
             # it counted from the ear opening plus the start timeout, so an enrolment ran to 98 s).
             if speaking and t - t_speech > max_seconds:
-                return np.concatenate(blocks)
+                return self._captured(blocks, probs)
+
+    def _captured(self, blocks: list[np.ndarray], probs: list[float]) -> np.ndarray:
+        """The capture's audio; its blocks' speech probabilities are kept for last_capture_vad()."""
+        self._capture_vad = np.asarray(probs, dtype=np.float32)
+        return np.concatenate(blocks)
+
+    def last_capture_vad(self) -> np.ndarray:
+        """The VAD's speech probability for each VAD_BLOCK of the audio the last record() returned:
+        element i covers samples [i * VAD_BLOCK, (i + 1) * VAD_BLOCK). Raises when the last
+        record() returned no audio (TIMEOUT, an error)."""
+        if self._capture_vad is None:
+            raise RuntimeError("the last record() returned no audio")
+        return self._capture_vad
 
     def _turn_ended(self, turn: EndOfTurn, audio: np.ndarray, quiet: tuple[int, int], speech_at: int,
                     silence_seconds: float) -> bool:
@@ -1783,14 +1835,17 @@ class TelegramLink:
                      p, quiet[1] / VAD_RATE, turn.threshold, infer_ms)
         return end
 
-    def resolve_continuation(self, op: str, *, own: bool) -> bool:
+    def resolve_continuation(self, op: str, *, own: bool, cue: np.ndarray, cue_rate: int) -> bool:
         """Before `op` plays anything or opens the ear (docs/DESIGN_TURN_TAKING.md 4.3). No open
         continuation: False at once. `own` False (another session's op: his words were for the
         session that listened) drops it unread. Otherwise a fresh VAD (window seconds of silence) reads the
         frames queued since the model ended the capture, waiting until the window has passed:
         a speech start in a frame that arrived within `window` of t_quiet means his turn
-        continued. Then True: TURN_CONTINUED_EVENT, and the next record(resume=True) starts on
-        those frames, the capture's pre-roll first. Else False: CONTINUATION_DROPPED_EVENT,
+        continued. Then True: `cue` (the ear-open beep) is queued at once, so he hears that the
+        ear is open again (DECISION (Frank, 2026-12-05), design 4.4), TURN_CONTINUED_EVENT, and the
+        next record(resume=True) starts on those frames, the capture's pre-roll first. The beep
+        is queued, not waited for: _listening stays set, so his frames keep queueing while it
+        plays and the resumed capture hears them all. Else False: CONTINUATION_DROPPED_EVENT,
         the ear closes and the queue is emptied as before. Raises CallEnded."""
         if self._carried is not None:
             # a previous op resolved a continued turn and failed before it heard the rest: its
@@ -1828,9 +1883,16 @@ class TelegramLink:
                 if self._ended.is_set():   # _on_ended ran during the VAD: nothing to carry
                     self._carried = None
                     raise CallEnded(f"the Telegram call ended before {op}")
-                self._event(TURN_CONTINUED_EVENT, gap_ms=round((t - c.t_quiet) * 1000), op=op)
-                log.info("end of turn: his speech continued %.2fs after the silence began; %s hears the rest "
-                         "and plays nothing", t - c.t_quiet, op)
+                # The ear-open beep, once per continuation: only here does a continuation become
+                # a continued turn, and _continuation is already cleared (design 4.4).
+                self._run(self._queue_cue(to_call_pcm(cue, cue_rate)), STREAM_STEP_TIMEOUT,
+                          "queueing the ear-open beep")
+                beep_ms = round(len(cue) / cue_rate * 1000)
+                self._event(TURN_CONTINUED_EVENT, gap_ms=round((t - c.t_quiet) * 1000), op=op,
+                            ear_open_beep_ms=beep_ms, detected_ms=round((time.monotonic() - c.t_quiet) * 1000))
+                log.info("end of turn: his speech continued %.2fs after the silence began; detected %.2fs after "
+                         "it, the ear-open beep (%d ms) queued; %s hears the rest and plays nothing of its own",
+                         t - c.t_quiet, time.monotonic() - c.t_quiet, beep_ms, op)
                 return True
         self._continuation = None
         self._listen_until = None

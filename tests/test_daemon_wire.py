@@ -79,7 +79,7 @@ class HoldingLink:
     def info(self) -> dict:
         return {"state": self._state, "generation": 1, "end_reason": None}
 
-    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
         return False
 
     def state(self) -> str:
@@ -345,7 +345,7 @@ class TurnLink:
     def info(self) -> dict:
         return {"state": self._state, "generation": self.generation, "end_reason": None}
 
-    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
         return False
 
     def state(self) -> str:
@@ -373,6 +373,9 @@ class TurnLink:
         n = sum(len(a) for _tag, a in segments)
         self.log.append("speech")
         return tg.PlayOutcome(None, n, None, n / rate)
+
+    def last_capture_vad(self):   # the audio record() returns: 3 s, every block quiet
+        return np.zeros(3 * 16000 // tg.VAD_BLOCK, dtype=np.float32)
 
     def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         self.log.append("record")
