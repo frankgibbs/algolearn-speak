@@ -244,6 +244,209 @@ def summarize(rows: list) -> dict:
     return res
 
 
+# ------------------------------------------------------------------ part 5 and 6 (2026-12-05, after the call)
+#
+# 5. Overstay: how long the ear stays open after his last word. A kept clip ends at Whisper's last
+#    segment; the daemon's "capture: Ss of speech ..." log line (speak_telegram._capture) gives the
+#    VAD's speech up to the final silence. The capture's audio starts PRE_ROLL_BLOCKS blocks before
+#    the VAD's start event, and the clip starts at the later of PRE_ROLL_SECONDS and Whisper's first
+#    segment (taken as PRE_ROLL_SECONDS: Whisper's first segment starts at 0.00 without word
+#    timestamps). So the VAD's speech ran past his last word by
+#        overstay = S + PRE_ROLL_BLOCKS * BLOCK / RATE - (PRE_ROLL_SECONDS + clip seconds)
+#    and the ear stayed open overstay + the logged final silence after it.
+# 6. The extended rule: besides the score 1.0 s into a VAD silence (item 1), the model is also asked
+#    on a regular beat while the audio is low-level or the VAD is doubtful. A block is "firm" when
+#    Silero scores it at or over the VAD threshold (0.5) and its level is within LOW_DB of his
+#    speech level in this capture (the median dBFS of the capture's blocks at or over 0.5 so far);
+#    the quiet run is the time since the last firm block. Whenever the quiet run reaches a whole
+#    number of beats, the model is asked. A score taken under REUSE_SECONDS earlier is reused.
+
+PRE_ROLL_BLOCKS = int(PRE_ROLL_SECONDS * RATE / BLOCK)    # speak_telegram._capture's pre-roll: 15 blocks
+CAPTURE_RE = r"^(\S+ \S+),(\d+) .*capture: ([\d.]+)s of speech, first speech ([\d.]+)s .*ended after ([\d.]+)s"
+EXT_BEAT = 1.0
+EXT_THRESHOLD = 0.95
+LOW_DBS = (None, 25.0, 20.0, 15.0)   # None: doubtful only (Silero under 0.5); else also low-level
+REUSE_SECONDS = 0.3
+
+
+def overstay(clips: list, captures: str) -> dict:
+    """Part 5. Each kept clip joined to the capture line logged just before it was saved (the
+    capture, Whisper, the label, then the save, all under the audio lock)."""
+    import datetime as dt
+    import re
+
+    caps = []
+    for line in open(captures, encoding="utf-8"):
+        _ts, text = json.loads(line)
+        m = re.search(CAPTURE_RE, text)
+        if m:
+            t = dt.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").replace(microsecond=int(m[2]) * 1000)
+            caps.append((t, float(m[3]), float(m[5])))
+    caps.sort()
+    times = [c[0] for c in caps]
+    import bisect
+
+    rows = []
+    for name, _audio, _segs, side in clips:
+        at = dt.datetime.fromisoformat(side["at"]).replace(tzinfo=None)
+        i = bisect.bisect_right(times, at) - 1
+        if i < 0 or (at - caps[i][0]).total_seconds() > 30:
+            continue
+        _t, speech, quiet = caps[i]
+        over = speech + PRE_ROLL_BLOCKS * BLOCK / RATE - (PRE_ROLL_SECONDS + side["seconds"])
+        rows.append({"clip": name, "call": side["call"], "overstay_s": round(over, 3), "final_silence_s": quiet,
+                     "ear_open_after_last_word_s": round(over + quiet, 3)})
+    ear = np.array([r["ear_open_after_last_word_s"] for r in rows])
+    over = np.array([r["overstay_s"] for r in rows])
+    res = {"capture_lines": len(caps), "clips_joined": len(rows),
+           "first_capture": str(caps[0][0]) if caps else None, "last_capture": str(caps[-1][0]) if caps else None,
+           "overstay_s_quantiles_10_25_50_75_90_95_99": [float(np.quantile(over, q)) for q in (.1, .25, .5, .75, .9, .95, .99)],
+           "ear_open_after_last_word_s_quantiles_10_25_50_75_90_95_99": [float(np.quantile(ear, q)) for q in (.1, .25, .5, .75, .9, .95, .99)],
+           "ear_open_over": {str(t): {"replies": int(np.sum(ear > t)), "share": float(np.mean(ear > t))}
+                             for t in (2.5, 3.0, 4.0, 5.0, 7.0)},
+           "calls_with_ear_open_over_3s": len({r["call"] for r in rows if r["ear_open_after_last_word_s"] > 3.0}),
+           "calls": len({r["call"] for r in rows})}
+    return res, rows
+
+
+class _ProbVad:
+    """The Silero model with its last probability kept (VADIterator calls model(x, sr))."""
+
+    def __init__(self, model) -> None:
+        self.model = model
+        self.p = 0.0
+
+    def __call__(self, x, sr):
+        out = self.model(x, sr)
+        self.p = float(out.item())
+        return out
+
+    def reset_states(self) -> None:
+        self.model.reset_states()
+
+
+def replay_extended(audio: np.ndarray, bank: np.ndarray | None, vad_model, turn: SmartTurn,
+                    rng: np.random.Generator) -> dict:
+    """One clip as replay() builds it (same padding, same rng draws), with the triggers of item 1
+    and of the extended rule for each LOW_DBS. Returns, per rule, the scored triggers as
+    (seconds from the clip's first word, score), and where the VAD's end event came."""
+    from silero_vad import VADIterator
+    import torch
+
+    pre = noise(bank, PRE_ROLL_SECONDS, rng)
+    stream = np.concatenate([pre, audio, noise(bank, TAIL_SECONDS, rng)])
+    pv = _ProbVad(vad_model)
+    it = VADIterator(pv, threshold=0.5, sampling_rate=RATE,
+                     min_silence_duration_ms=int(SILENCE_SECONDS * 1000), speech_pad_ms=300)
+    cache: dict[int, float] = {}
+
+    def score(fed: int) -> float:
+        if fed not in cache:
+            cache[fed] = turn(stream[:fed])
+        return cache[fed]
+
+    rules = {"item1": []} | {f"ext_{'doubt' if d is None else int(d)}": [] for d in LOW_DBS}
+    last_firm = {k: None for k in rules if k != "item1"}
+    last_score_at = {k: -10**9 for k in rules}
+    scored_silence = None
+    levels: list[float] = []
+    speaking, end_fed = False, None
+    for i in range(0, len(stream) - BLOCK + 1, BLOCK):
+        block = stream[i:i + BLOCK]
+        event = it(torch.from_numpy(block.copy()), return_seconds=False)
+        fed = i + BLOCK
+        if event and "start" in event:
+            speaking = True
+        if event and "end" in event:
+            end_fed = fed
+            break
+        if not speaking:
+            continue
+        p = pv.p
+        db = 10 * math.log10(float(np.mean(block.astype(np.float64) ** 2)) + 1e-12)
+        if p >= 0.5:
+            levels.append(db)
+        ref = float(np.median(levels)) if levels else db
+        t = (fed - len(pre)) / RATE
+        # item 1: once per VAD silence, when it reaches EXT_BEAT
+        q = (int(it.temp_end), int(it.current_sample - it.temp_end)) if it.triggered and it.temp_end else None
+        if q is not None and q[1] >= EXT_BEAT * RATE and scored_silence != q[0]:
+            scored_silence = q[0]
+            rules["item1"].append((t, score(fed)))
+            for k in last_firm:
+                if fed - last_score_at[k] >= REUSE_SECONDS * RATE:
+                    rules[k].append((t, score(fed)))
+                    last_score_at[k] = fed
+        for d, k in zip(LOW_DBS, last_firm):
+            firm = p >= 0.5 and (d is None or db >= ref - d)
+            if firm:
+                last_firm[k] = fed
+                continue
+            run = fed - (last_firm[k] if last_firm[k] is not None else fed)
+            beat = int(EXT_BEAT * RATE)
+            # the quiet run crossed a whole number of beats with this block
+            if run >= beat and (run // beat) != ((run - BLOCK) // beat) and fed - last_score_at[k] >= REUSE_SECONDS * RATE:
+                rules[k].append((t, score(fed)))
+                last_score_at[k] = fed
+    return {"rules": rules, "speech_end": len(audio) / RATE,
+            "vad_end": (end_fed - len(pre)) / RATE if end_fed is not None else None, "scored": len(cache)}
+
+
+def extended(clips: list, model_path: str, out: dict) -> dict:
+    """Part 6, on the same clips, call-noise padding and rng sequence as end_of_turn (so item 1
+    here reproduces its 1.0 s / 0.95 row). A trigger before his last word (Whisper's end, less
+    0.25 s, as replay() marks the final silence) with a score at or over EXT_THRESHOLD is a false
+    end; the first one at or after it ends the turn there instead of at the VAD's end event."""
+    from silero_vad import load_silero_vad
+
+    vad_model = load_silero_vad()
+    banks = call_noise(clips, vad_model)
+    turn = SmartTurn(model_path)
+    rng = np.random.default_rng(20261205)
+    rows = []
+    for name, audio, _segs, side in clips:
+        if side["call"] not in banks:
+            continue
+        r = replay_extended(audio, banks[side["call"]], vad_model, turn, rng)
+        r["clip"] = name
+        rows.append(r)
+    out["extended_rows"] = rows
+    return summarize_extended(rows)
+
+
+def summarize_extended(rows: list) -> dict:
+    """Per rule: false ends, early true ends and time saved against the VAD's end event. A reply
+    whose VAD never ended inside the TAIL_SECONDS of call noise is a replayed overstay (the line
+    noise kept the VAD in speech): its baseline end is taken as the end of the tail, a lower
+    bound, and the rule removes it when it ended the turn there."""
+    res = {"replies": len(rows), "beat": EXT_BEAT, "threshold": EXT_THRESHOLD, "reuse_s": REUSE_SECONDS,
+           "vad_did_not_end_in_tail": sum(r["vad_end"] is None for r in rows), "rules": {}}
+    for k in rows[0]["rules"]:
+        fe, saved, early, scores_per_reply, removed = 0, [], 0, [], 0
+        for r in rows:
+            trig = r["rules"][k]
+            scores_per_reply.append(len(trig))
+            base = r["vad_end"] if r["vad_end"] is not None else r["speech_end"] + TAIL_SECONDS
+            cut = r["speech_end"] - 0.25
+            if any(t < cut and p >= EXT_THRESHOLD for t, p in trig):
+                fe += 1
+                continue
+            end = next((t for t, p in trig if t >= cut and p >= EXT_THRESHOLD), None)
+            if end is not None and end < base:
+                early += 1
+                saved.append(base - end)
+                removed += r["vad_end"] is None
+            else:
+                saved.append(0.0)
+        n = len(rows)
+        lo, hi = wilson(fe, n)
+        res["rules"][k] = {"false_end_replies": fe, "false_end_rate": fe / n, "false_end_ci95": [lo, hi],
+                           "true_end_early": early, "mean_saved_s": float(np.mean(saved)),
+                           "tail_overstays_ended": removed,
+                           "scores_per_reply_mean": float(np.mean(scores_per_reply))}
+    return res
+
+
 def snippets(clips: list, voiceprint: str) -> dict:
     """Part 2: best score over the prints, per snippet length, Frank's clips and the other voices."""
     from speak_engines import SpeakerEmbedder
@@ -363,10 +566,35 @@ def main() -> None:
     ap.add_argument("voiceprint")
     ap.add_argument("events")
     ap.add_argument("out")
-    ap.add_argument("--part", choices=("all", "cost", "end_of_turn", "watch"), default="all")
+    ap.add_argument("--part", choices=("all", "cost", "end_of_turn", "watch", "overstay", "extended"), default="all")
     ap.add_argument("--tail", choices=("call_noise", "zeros"), default="call_noise")
+    ap.add_argument("--rows", help="part extended: summarize this saved extended-rows.json instead of replaying")
+    ap.add_argument("--captures", help="part overstay: the daemon's 'capture:' log lines from Loki, one JSON [ts, line] per row")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    if a.part in ("overstay", "extended"):
+        clips = load_clips(a.replies)
+        frank = [c for c in clips if c[3]["authenticated"] and c[3]["label"] not in EXCLUDED_LABELS]
+        if a.part == "overstay":
+            if not a.captures:
+                raise SystemExit("--part overstay needs --captures")
+            res, rows = overstay(frank, a.captures)
+            res["all_labels"] = overstay(clips, a.captures)[0]
+            json.dump(res, open(os.path.join(a.out, "overstay.json"), "w"), indent=1)
+            json.dump(rows, open(os.path.join(a.out, "overstay-rows.json"), "w"))
+            return
+        raw: dict = {}
+        if a.rows:   # re-summarize a saved run without replaying
+            raw["extended_rows"] = [{**r, "rules": {k: [tuple(x) for x in v] for k, v in r["rules"].items()}}
+                                    for r in json.load(open(a.rows))]
+            res = summarize_extended(raw["extended_rows"])
+        else:
+            res = extended(frank, a.model, raw)
+        json.dump(res, open(os.path.join(a.out, "extended.json"), "w"), indent=1)
+        json.dump([{"clip": r["clip"], "speech_end": r["speech_end"], "vad_end": r["vad_end"],
+                    "rules": {k: [[round(t, 3), round(p, 5)] for t, p in v] for k, v in r["rules"].items()}}
+                   for r in raw["extended_rows"]], open(os.path.join(a.out, "extended-rows.json"), "w"))
+        return
     if a.part == "cost":
         json.dump(cost(a.model), open(os.path.join(a.out, "cost.json"), "w"), indent=1)
         return

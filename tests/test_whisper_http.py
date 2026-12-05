@@ -35,6 +35,9 @@ class FakeEngines:
         self.gate: threading.Event | None = None   # set: transcribe blocks until it is set
         self.entered = threading.Event()
 
+    def turn_end(self, audio):   # only the real link asks the turn model
+        raise AssertionError("turn_end called through a fake link")
+
     def transcribe(self, audio: np.ndarray) -> str:
         self.calls.append(audio)
         self.entered.set()
@@ -68,7 +71,7 @@ class FakeLink:
 
 
 OWNER_SESSION = d.Speaker("s-test", "algolearn-speak")   # the tool op these tests hold the lock with
-SETTINGS = {"SPEAK_QUIET_HOURS": "22:00-07:00", "quiet_window": (1320, 420),
+SETTINGS = {"SPEAK_QUIET_HOURS": "22:00-07:00", "quiet_window": (1320, 420), "SPEAK_END_OF_TURN_BEAT": 1.0, "SPEAK_END_OF_TURN_THRESHOLD": 0.95, 
             "tz": None, "phrases": {"hold on": "hold", "continue": "resume"}}
 
 

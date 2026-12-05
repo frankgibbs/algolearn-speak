@@ -15,6 +15,13 @@ the Kokoro repo, exactly ENGLISH_VOICES, are loaded on the CPU at start; each sy
 a Voice (a pack, one voice or a weighted blend, and a speed) resolved from the speaking
 project's persona. The British voices (bf_, bm_) speak with American pronunciation: the one
 KPipeline is lang_code "a" (owner decision 2026-10-22; a British path may come later).
+
+End of turn (docs/DESIGN_TURN_TAKING.md 4.1, DECISION (Frank, 2026-12-05)): Smart Turn v3.2
+(pipecat-ai/smart-turn-v3, BSD 2-Clause, Copyright (c) 2025 Daily) on the CPU, its published
+fp32 CPU ONNX file through onnxruntime on one thread, so nothing is added to GPU 0. The
+feature step is pipecat's inference.py: the last 8 s at 16 kHz, zero-padded at the front,
+through transformers' WhisperFeatureExtractor(chunk_length=8). A load failure stops the
+daemon: there is no 2 s-only mode.
 """
 
 from __future__ import annotations
@@ -147,6 +154,58 @@ def word_span(segment: Any) -> tuple[float, float, str]:
     return float(segment.start), float(segment.start), segment.text
 
 
+TURN_WINDOW_SECONDS = 8   # Smart Turn's input: the last 8 s, zero-padded at the front
+
+
+def parse_turn_model(spec: str) -> tuple[str, str, str]:
+    """SPEAK_END_OF_TURN_MODEL "<repo>@<revision>:<file>" -> (repo, revision, file). The revision
+    is required: the threshold was measured on that exact file (docs/DESIGN_TURN_TAKING.md 3)."""
+    m = re.fullmatch(r"([\w.-]+/[\w.-]+)@([0-9a-f]{40}):([\w./-]+\.onnx)", spec)
+    if m is None:
+        raise ValueError(f"end-of-turn model {spec!r} is not <owner>/<repo>@<40-hex revision>:<file>.onnx")
+    return m.group(1), m.group(2), m.group(3)
+
+
+class TurnModel:
+    """Smart Turn v3.2 on the CPU (pipecat-ai/smart-turn, BSD 2-Clause, Copyright (c) 2025
+    Daily): its inference.py with the onnxruntime session on one thread. Loaded and warmed at
+    start; any failure raises."""
+
+    def __init__(self, spec: str) -> None:
+        import onnxruntime as ort
+        from huggingface_hub import hf_hub_download
+        from transformers import WhisperFeatureExtractor
+
+        repo, revision, filename = parse_turn_model(spec)
+        path = hf_hub_download(repo, filename, revision=revision)
+        so = ort.SessionOptions()
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        so.inter_op_num_threads = 1
+        so.intra_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self._session = ort.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
+        if self._session.get_providers() != ["CPUExecutionProvider"]:
+            raise RuntimeError(f"the end-of-turn model runs on {self._session.get_providers()}, not the CPU only")
+        self._features = WhisperFeatureExtractor(chunk_length=TURN_WINDOW_SECONDS)
+        self._lock = threading.Lock()   # one session, one thread at a time
+        t0 = time.perf_counter()
+        p = self(np.zeros(TURN_WINDOW_SECONDS * STT_RATE, dtype=np.float32))
+        log.info("end-of-turn model %s loaded from %s; warm-up p %.3f in %.0f ms", spec, path, p,
+                 (time.perf_counter() - t0) * 1000)
+
+    def __call__(self, audio: np.ndarray) -> float:
+        n = TURN_WINDOW_SECONDS * STT_RATE
+        audio = audio[-n:] if len(audio) > n else np.pad(audio, (n - len(audio), 0))
+        f = self._features(audio, sampling_rate=STT_RATE, return_tensors="np", padding="max_length",
+                           max_length=n, truncation=True, do_normalize=True)
+        x = f.input_features.squeeze(0).astype(np.float32)[None]
+        with self._lock:
+            p = float(self._session.run(None, {"input_features": x})[0][0].item())
+        if not 0.0 <= p <= 1.0:
+            raise RuntimeError(f"the end-of-turn model returned {p}, not a probability")
+        return p
+
+
 class Engines:
     """Loaded once, synchronously, at daemon start (before Telegram connects and before
     the port is bound), so a reachable daemon always has its models.
@@ -165,15 +224,17 @@ class Engines:
         self._whisper = None
         self._speaker: SpeakerEmbedder | None = None
         self._mood: speak_mood.MoodModel | None = None
+        self._turn: TurnModel | None = None
 
     @property
     def voices(self) -> list[str]:
         """The English voice ids this daemon can speak with, sorted."""
         return sorted(self.packs)
 
-    def load(self, default_voice: str, default_speed: float) -> None:
+    def load(self, default_voice: str, default_speed: float, turn_model: str) -> None:
         """Load and warm both models and every English voice pack. `default_voice` (SPEAK_VOICE)
-        must be one of the English voices; the warm-up speaks with it."""
+        must be one of the English voices; the warm-up speaks with it. `turn_model` is
+        SPEAK_END_OF_TURN_MODEL, "<repo>@<revision>:<file>" (TurnModel)."""
         import torch
         from faster_whisper import WhisperModel
         from kokoro import KPipeline
@@ -222,9 +283,18 @@ class Engines:
                  torch.cuda.memory_allocated(0) / 2**20, torch.cuda.memory_reserved(0) / 2**20,
                  torch.cuda.max_memory_reserved(0) / 2**20)
         self.release_reply_memory("startup")
-        log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s, speaker=%s, mood=%s, on %s)",
+        self._turn = TurnModel(turn_model)
+        log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s, speaker=%s, mood=%s, "
+                 "turn=%s on the CPU, on %s)",
                  time.time() - t0, self.kokoro_model, len(self.packs), default_voice, self.whisper_model,
-                 WHISPER_COMPUTE_TYPE, SPEAKER_MODEL, speak_mood.MOOD_MODEL, torch.cuda.get_device_name(0))
+                 WHISPER_COMPUTE_TYPE, SPEAKER_MODEL, speak_mood.MOOD_MODEL, turn_model, torch.cuda.get_device_name(0))
+
+    def turn_end(self, audio: np.ndarray) -> float:
+        """The probability that the owner has finished his turn, from the capture so far (16 kHz
+        float32 mono; design 4.1). Raises if the turn model is not loaded."""
+        if self._turn is None:
+            raise RuntimeError("the end-of-turn model is not loaded (Engines.load)")
+        return self._turn(audio)
 
     def load_voices(self, default_voice: str) -> None:
         """Fetch the ENGLISH_VOICES packs of the Kokoro repo (snapshot_download into the HF

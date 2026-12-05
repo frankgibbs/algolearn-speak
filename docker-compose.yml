@@ -35,6 +35,11 @@ services:
       SPEAK_MOOD_BASELINE_FILE: /var/lib/speak/mood_baseline.json   # Frank's mood baseline (design 13.3); missing: the daemon stops
       SPEAK_MOOD_TURNS_FILE: /var/lib/speak/mood_turns.jsonl   # every scored reply's raw mood scores, for recalibrating (design 13.6)
       SPEAK_PULSE_TARGET: proxmox01.home.arpa:6743   # case lights pulse with the persona's voice (lan/gpu/case-fan-loop/DESIGN-voice-pulse.md)
+      # The model end of turn (docs/DESIGN_TURN_TAKING.md 4.1, DECISION Frank 2026-12-05): Smart Turn v3.2 on the CPU,
+      # scored once 1.0 s into a silence after his speech; at p >= 0.95 the turn ends there. The 2 s silence stays the ceiling.
+      SPEAK_END_OF_TURN_MODEL: "pipecat-ai/smart-turn-v3@f766f81d3cfdf7737ac64aad813d91bbfd56bf93:smart-turn-v3.2-cpu.onnx"
+      SPEAK_END_OF_TURN_BEAT: "1.0"
+      SPEAK_END_OF_TURN_THRESHOLD: "0.95"
     volumes:
       - speak_models:/root/.cache/huggingface   # models download once, not on every rebuild
       - speak_state:/var/lib/speak              # the persona registry and missed calls survive rebuilds

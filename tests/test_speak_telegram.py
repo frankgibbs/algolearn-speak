@@ -721,7 +721,7 @@ class TestRecord(LinkCase):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
         cue = (0.5 * np.sin(2 * np.pi * 880 * np.arange(2400) / 24000)).astype(np.float32)   # 0.1 s
         result = {}
-        t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(10, 0.3, 5, cue, 24000)))
+        t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(10, 0.3, 5, cue, 24000, turn=None)))
         t.start()
         self.wait_until(lambda: self.link._listening)
         loud = [f for f in self.calls.frames if f != bytes(tg.FRAME_BYTES)]
@@ -739,7 +739,7 @@ class TestRecord(LinkCase):
         # the capture ends about 0.4 s into the speech, not 4.4 s after the ear opened.
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
         result = {}
-        t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(0.4, 0.3, 4, None, 24000)))
+        t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(0.4, 0.3, 4, None, 24000, turn=None)))
         t.start()
         self.wait_until(lambda: self.link._listening)
         feeder = threading.Thread(target=lambda: self.push_incoming(speech_frames(3.0), pace=0.01))
@@ -751,13 +751,13 @@ class TestRecord(LinkCase):
 
     def test_nobody_speaks(self):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
-        self.assertIs(self.link.record(10, 0.3, 0.3, None, 24000), tg.TIMEOUT)
+        self.assertIs(self.link.record(10, 0.3, 0.3, None, 24000, turn=None), tg.TIMEOUT)
 
     def test_the_capture_line_reports_speech_and_silence(self):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
         result = {}
         with self.assertLogs("speak.telegram", "INFO") as logs:
-            t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(10, 0.6, 5, None, 24000)))
+            t = threading.Thread(target=lambda: result.setdefault("audio", self.link.record(10, 0.6, 5, None, 24000, turn=None)))
             t.start()
             self.wait_until(lambda: self.link._listening)
             self.push_incoming(speech_frames(0.2, loud=False) + speech_frames(1.0) + speech_frames(1.0, loud=False))
@@ -798,11 +798,197 @@ class TestRecord(LinkCase):
         self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
         threading.Timer(0.2, self.remote_hang_up).start()
         with self.assertRaisesRegex(tg.CallEnded, "during listen"):
-            self.link.record(10, 0.3, 5, None, 24000)
+            self.link.record(10, 0.3, 5, None, 24000, turn=None)
 
     def test_record_without_a_call_raises(self):
         with self.assertRaises(tg.CallEnded):
-            self.link.record(10, 0.3, 5, None, 24000)
+            self.link.record(10, 0.3, 5, None, 24000, turn=None)
+
+
+
+class TestEndOfTurn(LinkCase):
+    """The model end of turn and its continuation (docs/DESIGN_TURN_TAKING.md 4.1, 4.3)."""
+
+    def setUp(self):
+        super().setUp()
+        self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        self.scores: list[int] = []   # the length of each audio the scorer was given
+
+    def turn(self, p):
+        def score(audio):
+            self.scores.append(len(audio))
+            return p
+        return tg.EndOfTurn(score, 0.2, 0.95)
+
+    def capture(self, turn, frames, silence=1.0):
+        result = {}
+        t = threading.Thread(target=lambda: result.setdefault(
+            "audio", self.link.record(10, silence, 5, None, 24000, turn=turn)))
+        t.start()
+        self.wait_until(lambda: self.link._listening)
+        self.push_incoming(frames)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        return result["audio"]
+
+    def model_end(self):
+        with self.assertLogs("speak.telegram", "INFO") as logs:
+            audio = self.capture(self.turn(0.99), speech_frames(1.0) + speech_frames(0.4, loud=False))
+        self.assertTrue(any("ended by the turn model (p 0.990)" in m for m in logs.output), logs.output)
+        return audio
+
+    def test_a_high_score_at_the_beat_ends_the_turn_and_keeps_the_ear_open(self):
+        audio = self.model_end()
+        self.assertLess(len(audio) / tg.VAD_RATE, 1.0 + tg.PRE_ROLL_SECONDS + 0.4)
+        self.assertEqual(len(self.scores), 1)   # once per silence
+        (e,) = events_named(self.link, tg.END_OF_TURN_EVENT)
+        self.assertEqual((e["p"], e["decision"], e["threshold"]), (0.99, "end", 0.95))
+        self.assertGreaterEqual(e["beat_ms"], 200)
+        self.assertIsNotNone(self.link._continuation)
+        self.assertTrue(self.link._listening)
+        self.assertIsNotNone(self.link._listen_until)
+
+    def test_a_low_score_changes_nothing(self):
+        with self.assertLogs("speak.telegram", "INFO") as logs:
+            audio = self.capture(self.turn(0.5), speech_frames(1.0) + speech_frames(1.4, loud=False))
+        self.assertEqual(len(self.scores), 1)   # scored once; the silence rule still ended it
+        (e,) = events_named(self.link, tg.END_OF_TURN_EVENT)
+        self.assertEqual(e["decision"], "wait")
+        self.assertTrue(any("under 0.95: waiting" in m for m in logs.output), logs.output)
+        self.assertTrue(any("ended after" in m and "of silence (silence_seconds 1.0)" in m for m in logs.output))
+        self.assertGreater(len(audio) / tg.VAD_RATE, 1.9)
+        self.assertIsNone(self.link._continuation)
+        self.assertFalse(self.link._listening)
+
+    def test_each_silence_is_scored_once(self):
+        frames = (speech_frames(0.6) + speech_frames(0.4, loud=False) + speech_frames(0.6)
+                  + speech_frames(1.4, loud=False))
+        self.capture(self.turn(0.1), frames)
+        self.assertEqual([e["decision"] for e in events_named(self.link, tg.END_OF_TURN_EVENT)], ["wait", "wait"])
+
+    def test_no_turn_never_scores(self):
+        self.capture(None, speech_frames(1.0) + speech_frames(1.4, loud=False))
+        self.assertEqual(events_named(self.link, tg.END_OF_TURN_EVENT), [])
+        self.assertIsNone(self.link._continuation)
+
+    def test_a_scorer_failure_propagates(self):
+        def broken(audio):
+            raise RuntimeError("onnx failed")
+        result = {}
+
+        def run():
+            try:
+                self.link.record(10, 1.0, 5, None, 24000, turn=tg.EndOfTurn(broken, 0.2, 0.95))
+            except RuntimeError as e:
+                result["error"] = e
+        t = threading.Thread(target=run)
+        t.start()
+        self.wait_until(lambda: self.link._listening)
+        self.push_incoming(speech_frames(1.0) + speech_frames(0.4, loud=False))
+        t.join(5)
+        self.assertIn("onnx failed", str(result["error"]))
+
+    def test_speech_within_the_window_continues_the_turn(self):
+        self.model_end()
+        self.push_incoming(speech_frames(0.8) + speech_frames(1.2, loud=False))
+        with self.assertLogs("speak.telegram", "INFO") as logs:
+            self.assertTrue(self.link.resolve_continuation("converse", own=True))
+        self.assertTrue(any("end of turn: his speech continued" in m for m in logs.output))
+        (e,) = events_named(self.link, tg.TURN_CONTINUED_EVENT)
+        self.assertEqual(e["op"], "converse")
+        self.assertLess(e["gap_ms"], 1000)
+        self.assertIsNone(self.link._continuation)
+        with self.assertRaisesRegex(ValueError, "no cue"):
+            self.link.record(10, 1.0, 5, np.zeros(10, dtype=np.float32), 24000, turn=None, resume=True)
+        sent = len(self.calls.frames)
+        audio = self.link.record(10, 1.0, 5, None, 24000, turn=None, resume=True)
+        self.assertEqual(len(self.calls.frames) - sent < 5, True)   # no cue was played
+        self.assertGreater(len(audio) / tg.VAD_RATE, 0.7)          # the continued words
+        self.assertIsNone(self.link._carried)
+        self.assertFalse(self.link._listening)
+
+    def test_no_speech_within_the_window_drops_it(self):
+        self.model_end()
+        t0 = time.monotonic()
+        self.assertFalse(self.link.resolve_continuation("speak", own=True))
+        self.assertLess(time.monotonic() - t0, 1.5)
+        (e,) = events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)
+        self.assertEqual((e["op"], e["own"]), ("speak", True))
+        self.assertIsNone(self.link._continuation)
+        self.assertFalse(self.link._listening)
+        self.assertTrue(self.link._incoming.empty())
+        self.assertFalse(self.link.resolve_continuation("speak", own=True))   # nothing open: False at once
+        self.assertEqual(len(events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)), 1)
+
+    def test_another_sessions_op_drops_it_unread(self):
+        self.model_end()
+        self.push_incoming(speech_frames(0.8))
+        t0 = time.monotonic()
+        self.assertFalse(self.link.resolve_continuation("speak", own=False))
+        self.assertLess(time.monotonic() - t0, 0.3)
+        (e,) = events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)
+        self.assertFalse(e["own"])
+        self.assertTrue(self.link._incoming.empty())
+
+    def test_play_and_record_refuse_an_open_continuation(self):
+        self.model_end()
+        with self.assertRaisesRegex(RuntimeError, "unresolved end-of-turn continuation"):
+            self.link.play(np.zeros(100, dtype=np.float32), 24000)
+        with self.assertRaisesRegex(RuntimeError, "unresolved end-of-turn continuation"):
+            self.link.record(10, 1.0, 5, None, 24000, turn=None)
+        self.link.queue_cue(np.zeros(100, dtype=np.float32), 24000)   # the chime after an end is allowed
+
+    def test_resume_without_a_continued_turn_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "without a continued turn"):
+            self.link.record(10, 1.0, 5, None, 24000, turn=None, resume=True)
+
+    def test_the_call_ending_clears_the_continuation(self):
+        self.model_end()
+        self.link.hang_up()
+        self.assertIsNone(self.link._continuation)
+        self.assertIsNone(self.link._listen_until)
+        (e,) = events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)
+        self.assertEqual(e["reason"], "call_ended")   # observed, so the live false-end rate counts it
+
+    def test_a_scorer_failure_is_recorded(self):
+        def broken(audio):
+            raise RuntimeError("onnx failed")
+        t = threading.Thread(target=lambda: self.assertRaises(
+            RuntimeError, self.link.record, 10, 1.0, 5, None, 24000, turn=tg.EndOfTurn(broken, 0.2, 0.95)))
+        t.start()
+        self.wait_until(lambda: self.link._listening)
+        self.push_incoming(speech_frames(1.0) + speech_frames(0.4, loud=False))
+        t.join(5)
+        (e,) = events_named(self.link, tg.END_OF_TURN_EVENT)
+        self.assertEqual(e["decision"], "error")
+        self.assertIn("onnx failed", e["error"])
+
+    def test_a_continued_turn_whose_op_failed_is_dropped_by_the_next_op(self):
+        self.model_end()
+        self.push_incoming(speech_frames(0.8) + speech_frames(1.2, loud=False))
+        self.assertTrue(self.link.resolve_continuation("converse", own=True))
+        # the op that resolved it fails before record(resume=True): the next op is not stuck
+        with self.assertLogs("speak.telegram", "WARNING") as logs:
+            self.assertFalse(self.link.resolve_continuation("speak", own=True))
+        self.assertTrue(any("never heard" in m for m in logs.output), logs.output)
+        self.assertEqual(events_named(self.link, tg.CONTINUATION_DROPPED_EVENT)[-1]["reason"], "op_failed")
+        self.assertIsNone(self.link._carried)
+        self.assertFalse(self.link._listening)
+        self.link.play(np.zeros(100, dtype=np.float32), 24000)   # no longer refused
+
+    def test_a_new_call_starts_with_no_continuation(self):
+        self.model_end()
+        # as if the call ended while the capture was scoring: the state outlived _on_ended
+        self.link._carried = [(0.0, b"")]
+        self.link.hang_up()
+        self.link._continuation = tg._Continuation(0.0, 1.0, ())
+        self.link._carried = [(0.0, b"")]
+        self.link._listening = True
+        self.link.call(np.zeros(100, dtype=np.float32), 24000, CALLER, "80FF00")
+        self.assertIsNone(self.link._continuation)
+        self.assertIsNone(self.link._carried)
+        self.assertFalse(self.link._listening)
+        self.link.play(np.zeros(100, dtype=np.float32), 24000)
 
 
 def _not_answered_case(exc):

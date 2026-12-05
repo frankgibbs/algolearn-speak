@@ -210,6 +210,15 @@ ACCEPT_PLAYING = frozenset({CMD_HOLD, CMD_INTERRUPT})   # the commands a watch a
 ACCEPT_HELD = frozenset({CMD_RESUME, CMD_INTERRUPT})    # ... and while it is held
 INTERRUPTION_HOLD_EXPIRED, INTERRUPTION_INTERRUPTED = "hold_expired", "interrupted"
 DURING_PLAYING, DURING_HELD = "playing", "held"   # where "let me interrupt" was heard
+# The model end of turn (DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.3): the turn
+# model ended his turn, then his speech went on within the silence rule's window, before the op's
+# text was played. The op plays nothing; its reply is an interrupt's: REPLY_INTERRUPTION with
+# "during" DURING_BEFORE_PLAYING and the whole text unspoken, then his continued words. A clip
+# (play_clip, a set item with no intro) is not played: "interrupted" true, "played_seconds" 0 and
+# REPLY_CONTINUED true. No version bump: an older client renders these as an interrupt, which is
+# what the owner did (he kept the turn).
+DURING_BEFORE_PLAYING = "before_playing"
+REPLY_CONTINUED = "continued"
 # The listen after an interrupt in speak and enrol_voice, which carry no listen parameters: listen's
 # own defaults (the client's listen/converse defaults are these too).
 LISTEN_MAX_SECONDS, LISTEN_SILENCE_SECONDS, LISTEN_START_TIMEOUT_SECONDS = 120.0, 2.0, 45.0

@@ -364,11 +364,11 @@ class DialLink(ScriptedLink):
             self._state = tg.CONNECTED
         return self.outcome
 
-    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
+    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         if self.no_speech:
             self.log.append(("record",))
             return tg.TIMEOUT
-        return super().record(max_seconds, silence_seconds, start_timeout_seconds, cue, rate)
+        return super().record(max_seconds, silence_seconds, start_timeout_seconds, cue, rate, turn=turn, resume=resume)
 
 
 class FloorServiceCase(HoldServiceCase):
@@ -671,10 +671,10 @@ class GateLink(TurnLink):
             self.speech_gate.wait(10)
         return super().play_watched(segments, rate, classify, accept, pulse_colour)
 
-    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
+    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         if self.gate is not None:
             self.gate.wait(10)
-        return super().record(max_seconds, silence_seconds, start_timeout_seconds, cue, rate)
+        return super().record(max_seconds, silence_seconds, start_timeout_seconds, cue, rate, turn=turn, resume=resume)
 
 
 class WireCase(unittest.TestCase):

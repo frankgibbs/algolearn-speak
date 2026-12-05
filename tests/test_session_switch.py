@@ -230,7 +230,7 @@ class TestRunLockedReply(SwitchCase):
     def test_a_failure_after_the_announcement_still_carries_it(self):
         self.placed_by(A)
 
-        def nobody(*args):
+        def nobody(*args, **kwargs):
             self.log.append(("record",))
             return tg.TIMEOUT
         self.link.record = nobody

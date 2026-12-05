@@ -366,7 +366,8 @@ class TestWatchFor(WatchCase):
 
 # ---------------------------------------------------------------------------- the service
 
-SETTINGS = {"SPEAK_QUIET_HOURS": "22:00-07:00", "quiet_window": (1320, 420), "tz": None,
+TURN_MODEL = "pipecat-ai/smart-turn-v3@f766f81d3cfdf7737ac64aad813d91bbfd56bf93:smart-turn-v3.2-cpu.onnx"
+SETTINGS = {"SPEAK_QUIET_HOURS": "22:00-07:00", "quiet_window": (1320, 420), "tz": None, "SPEAK_END_OF_TURN_BEAT": 1.0, "SPEAK_END_OF_TURN_THRESHOLD": 0.95, 
             "phrases": {"hold on": proto.CMD_HOLD, "go ahead": proto.CMD_RESUME, "continue": proto.CMD_RESUME,
                         "proceed": proto.CMD_RESUME, "let me interrupt": proto.CMD_INTERRUPT}}
 
@@ -456,6 +457,9 @@ class FakeEngines:
         self.split_long = split_long   # this sentence index comes as two segments
         self.heard = "hi Angie"
         self.voices: list[tuple] = []   # ("segment", sentence index, pack, speed) / ("whole", text, pack, speed)
+
+    def turn_end(self, audio):   # only the real link asks the turn model
+        raise AssertionError("turn_end called through a fake link")
 
     def voice_pack(self, blend):
         return eng.blend_key(blend)
@@ -550,7 +554,10 @@ class ScriptedLink:
         self.clock.t += min(seconds, timeout_s)
         return tg.TIMEOUT if seconds >= timeout_s else result
 
-    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
+    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+        return False
+
+    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         self.log.append(("record", max_seconds, silence_seconds, start_timeout_seconds))
         if self.records_fail:
             e = self.records_fail.pop(0)
@@ -604,7 +611,7 @@ def _locked(name: str):
     return op
 
 
-for _name in ("speak", "listen", "converse", "call", "hang_up", "enrol_voice"):
+for _name in ("speak", "listen", "converse", "call", "hang_up", "enrol_voice", "play_clip", "play_set_item"):
     setattr(LockedService, _name, _locked(_name))
 
 
@@ -883,6 +890,98 @@ class TestInterrupt(HoldServiceCase):
         self.assertNotIn(spk.ENROL_EVENT, [e[0] for e in self.link.events])
 
 
+
+class ContinuingLink(ScriptedLink):
+    """The turn model ended his last turn and his speech went on (docs/DESIGN_TURN_TAKING.md 4.3):
+    the next op's resolve_continuation() finds it continued once."""
+
+    def __init__(self, log, clock):
+        super().__init__(log, clock)
+        self.continued = True
+        self.resolved: list[tuple[str, bool]] = []
+
+    def resolve_continuation(self, op, *, own):
+        self.resolved.append((op, own))
+        out, self.continued = self.continued, False
+        return out
+
+    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
+        self.log.append(("resume" if resume else "fresh", cue is None, turn is not None))
+        return super().record(max_seconds, silence_seconds, start_timeout_seconds, cue, rate, turn=turn, resume=resume)
+
+
+class TestContinuedTurn(HoldServiceCase):
+    """DECISION (Frank, 2026-12-05): a wrong early end loses nothing; Lester's reply is not played
+    and Claude gets his continued words."""
+
+    def setUp(self):
+        super().setUp()
+        self.link = ContinuingLink(self.log, self.clock)
+        self.svc = locked_service(self.link, self.engines, SETTINGS, self.link.record_event)
+
+    def test_the_turn_model_settings_reach_every_turn_capture(self):
+        self.assertEqual((self.svc.end_of_turn.beat_seconds, self.svc.end_of_turn.threshold), (1.0, 0.95))
+        self.link.continued = False
+        self.svc.converse(self.sess, self.TEXT, 30, 1.5, 20, NEVER_LEFT)
+        self.assertIn(("fresh", False, True), self.log)   # converse's listen: a cue, the turn model on
+
+    def test_converse_plays_nothing_and_returns_his_continued_words(self):
+        result = self.svc.converse(self.sess, self.TEXT, 30, 1.5, 20, NEVER_LEFT)
+        self.assertEqual(self.plays(), [])
+        self.assertEqual(self.synths(), [])
+        self.assertEqual(result, {
+            "text": HEARD, proto.REPLY_HELD_SECONDS: 0.0,
+            proto.REPLY_INTERRUPTION: {"command": proto.INTERRUPTION_INTERRUPTED,
+                                       "during": proto.DURING_BEFORE_PLAYING, "cut_index": 1, "sentence_count": 3,
+                                       "cut_sentence": "One.", "unspoken": self.TEXT}})
+        self.assertIn(("resume", True, True), self.log)    # no cue: the ear never closed
+        self.assertIn(("record", 30, 1.5, 20), self.log)    # converse's own listen parameters
+        self.assertEqual(self.link.resolved, [("converse", False)])   # no earlier turn in this test
+
+    def test_speak_keeps_the_call_and_the_floor(self):
+        result = self.svc.speak(self.sess, self.TEXT, NEVER_LEFT)
+        self.assertEqual(self.plays(), [])
+        self.assertEqual(result["seconds"], 0.0)
+        self.assertEqual(result["text"], HEARD)
+        self.assertEqual(result[proto.REPLY_INTERRUPTION]["during"], proto.DURING_BEFORE_PLAYING)
+        self.assertIn(("record", proto.LISTEN_MAX_SECONDS, proto.LISTEN_SILENCE_SECONDS,
+                       proto.LISTEN_START_TIMEOUT_SECONDS), self.log)
+        self.assertEqual(self.link.hung_up, 0)
+
+    def test_listen_resumes_without_a_cue(self):
+        self.assertEqual(self.svc.listen(self.sess, 30, 1.5, 20), {"text": HEARD})
+        self.assertEqual(self.log[0], ("resume", True, True))   # nothing played before the capture: no cue
+
+    def test_the_own_flag_follows_the_session_that_last_listened(self):
+        self.link.continued = False
+        self.svc.converse(self.sess, self.TEXT, 30, 1.5, 20, NEVER_LEFT)
+        self.svc.converse(self.sess, self.TEXT, 30, 1.5, 20, NEVER_LEFT)
+        self.assertEqual(self.link.resolved[:2], [("converse", False), ("converse", True)])
+
+    def test_play_clip_does_not_play_the_clip(self):
+        clip = np.full(24000 * 3, 0.2, dtype=np.float32)
+        result = self.svc.play_clip(self.sess, clip, 24000, 30, 1.5, 20)
+        self.assertEqual(result, {"clip_seconds": 3.0, "played_seconds": 0.0, "interrupted": True,
+                                  proto.REPLY_CONTINUED: True, "text": HEARD})
+        self.assertEqual(self.plays(), [])
+
+    def test_play_set_with_an_intro_says_nothing(self):
+        clip = np.full(24000 * 3, 0.2, dtype=np.float32)
+        result = self.svc.play_set_item(self.sess, clip, 24000, "Number one.", False, 30, 1.5, 20, NEVER_LEFT)
+        self.assertEqual(self.plays(), [])
+        self.assertEqual(result[proto.REPLY_INTERRUPTION]["during"], proto.DURING_BEFORE_PLAYING)
+        self.assertEqual((result["clip_seconds"], result["played_seconds"], result["interrupted"]), (3.0, 0.0, False))
+        self.assertEqual(result["text"], HEARD)
+
+    def test_play_set_without_an_intro_does_not_play_the_clip(self):
+        clip = np.full(24000 * 3, 0.2, dtype=np.float32)
+        result = self.svc.play_set_item(self.sess, clip, 24000, None, False, 30, 1.5, 20, NEVER_LEFT)
+        self.assertEqual(self.plays(), [])
+        self.assertTrue(result[proto.REPLY_CONTINUED])
+        self.assertEqual(result[proto.REPLY_HELD_SECONDS], 0.0)
+        self.assertEqual(result["text"], HEARD)
+
+
 class TestClassify(HoldServiceCase):
     def heard(self, text: str) -> str | None:
         self.engines.heard = text
@@ -947,7 +1046,9 @@ class TestPhraseSettings(unittest.TestCase):
                "SPEAK_PULSE_TARGET": "proxmox01.home.arpa:6743",
                "SPEAK_REPLY_CLIPS_DIR": "/var/lib/speak/replies", "SPEAK_REPLY_CLIPS_MAX_MB": "500",
                "SPEAK_MOOD_BASELINE_FILE": "/var/lib/speak/mood_baseline.json",
-               "SPEAK_MOOD_TURNS_FILE": "/var/lib/speak/mood_turns.jsonl"}
+               "SPEAK_MOOD_TURNS_FILE": "/var/lib/speak/mood_turns.jsonl",
+               "SPEAK_END_OF_TURN_MODEL": TURN_MODEL, "SPEAK_END_OF_TURN_BEAT": "1.0",
+               "SPEAK_END_OF_TURN_THRESHOLD": "0.95"}
         with mock.patch.dict(os.environ, env):
             self.assertEqual(d.load_settings()["phrases"],
                              {"hold on": proto.CMD_HOLD, "go ahead": proto.CMD_RESUME, "continue": proto.CMD_RESUME,
@@ -956,6 +1057,49 @@ class TestPhraseSettings(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(RuntimeError, "SPEAK_HOLD_PHRASE"):
                 d.load_settings()
+
+    def turn_env(self, **over):
+        env = {"SPEAK_KOKORO_MODEL": "m", "SPEAK_VOICE": "af_heart", "SPEAK_SPEED": "1.0",
+               "SPEAK_WHISPER_MODEL": "w", "SPEAK_LANGUAGE": "en", "SPEAK_QUIET_HOURS": "22:00-07:00",
+               "SPEAK_HOLD_PHRASE": "hold on", "SPEAK_RESUME_PHRASES": "go ahead, continue",
+               "SPEAK_INTERRUPT_PHRASE": "let me interrupt", "TZ": "America/Los_Angeles",
+               "SPEAK_PERSONAS_FILE": "p", "SPEAK_MISSED_CALLS_FILE": "m", "SPEAK_VOICEPRINT_FILE": "v",
+               "SPEAK_PULSE_TARGET": "h:1", "SPEAK_REPLY_CLIPS_DIR": "r", "SPEAK_REPLY_CLIPS_MAX_MB": "500",
+               "SPEAK_MOOD_BASELINE_FILE": "b", "SPEAK_MOOD_TURNS_FILE": "t",
+               "SPEAK_END_OF_TURN_MODEL": TURN_MODEL, "SPEAK_END_OF_TURN_BEAT": "1.0",
+               "SPEAK_END_OF_TURN_THRESHOLD": "0.95"}
+        env.update(over)
+        return env
+
+    def test_the_end_of_turn_settings_are_read_as_numbers(self):
+        with mock.patch.dict(os.environ, self.turn_env(), clear=True):
+            s = d.load_settings()
+        self.assertEqual((s["SPEAK_END_OF_TURN_BEAT"], s["SPEAK_END_OF_TURN_THRESHOLD"]), (1.0, 0.95))
+        self.assertEqual(s["SPEAK_END_OF_TURN_MODEL"], TURN_MODEL)
+
+    def test_bad_end_of_turn_settings_fail_at_startup(self):
+        for over, msg in (({"SPEAK_END_OF_TURN_BEAT": "2.0"}, "SPEAK_END_OF_TURN_BEAT=2.0 must be"),
+                          ({"SPEAK_END_OF_TURN_BEAT": "0.05"}, "SPEAK_END_OF_TURN_BEAT=0.05 must be"),
+                          ({"SPEAK_END_OF_TURN_THRESHOLD": "0"}, "SPEAK_END_OF_TURN_THRESHOLD=0.0 must be"),
+                          ({"SPEAK_END_OF_TURN_THRESHOLD": "1.5"}, "SPEAK_END_OF_TURN_THRESHOLD=1.5 must be"),
+                          ({"SPEAK_END_OF_TURN_BEAT": "soon"}, "must be numbers"),
+                          ({"SPEAK_END_OF_TURN_MODEL": "pipecat-ai/smart-turn-v3:smart-turn-v3.2-cpu.onnx"},
+                           "SPEAK_END_OF_TURN_MODEL")):
+            with self.subTest(over=over), mock.patch.dict(os.environ, self.turn_env(**over), clear=True):
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    d.load_settings()
+        env = self.turn_env()
+        env.pop("SPEAK_END_OF_TURN_MODEL")
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "SPEAK_END_OF_TURN_MODEL"):
+                d.load_settings()
+
+    def test_compose_sets_the_end_of_turn_decision(self):
+        with open(os.path.join(ROOT, "docker-compose.yml")) as f:
+            compose = f.read()
+        self.assertIn(f'SPEAK_END_OF_TURN_MODEL: "{TURN_MODEL}"', compose)
+        self.assertIn('SPEAK_END_OF_TURN_BEAT: "1.0"', compose)
+        self.assertIn('SPEAK_END_OF_TURN_THRESHOLD: "0.95"', compose)
 
     def test_compose_sets_the_owner_phrases(self):
         with open(os.path.join(ROOT, "docker-compose.yml")) as f:
@@ -1041,6 +1185,33 @@ class TestClient(unittest.TestCase):
                                               "cut_index": 3,
                                               "sentence_count": 5, "cut_sentence": "Third.",
                                               "unspoken": "Third. Fourth. Fifth."}}
+
+    def test_a_continued_turn_says_nothing_was_spoken(self):   # docs/DESIGN_TURN_TAKING.md 4.3
+        reply = {**self.INTERRUPTED, "seconds": 0.0,
+                 proto.REPLY_INTERRUPTION: {**self.INTERRUPTED[proto.REPLY_INTERRUPTION],
+                                            "during": proto.DURING_BEFORE_PLAYING, "cut_index": 1,
+                                            "cut_sentence": "One.", "unspoken": "One. Two."}}
+        out = client._converse_result(reply)
+        self.assertTrue(out.startswith("[his turn continued before this was played; nothing was spoken; "
+                                       "he has the turn]\n"), out)
+        self.assertIn('not spoken (from the cut sentence): "One. Two."', out)
+        self.assertTrue(out.endswith("[speaker: Frank]\nwait" + proto.AUDIO_NOTE))
+        self.assertEqual(client._speak_result(reply), out)
+
+    def test_parse_turn_model(self):
+        self.assertEqual(eng.parse_turn_model(TURN_MODEL), ("pipecat-ai/smart-turn-v3",
+                         "f766f81d3cfdf7737ac64aad813d91bbfd56bf93", "smart-turn-v3.2-cpu.onnx"))
+        for bad in ("pipecat-ai/smart-turn-v3:smart-turn-v3.2-cpu.onnx",          # no revision
+                    "pipecat-ai/smart-turn-v3@main:smart-turn-v3.2-cpu.onnx",     # a branch, not a commit
+                    "pipecat-ai/smart-turn-v3@f766f81d3cfdf7737ac64aad813d91bbfd56bf93:model.bin"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "is not <owner>/<repo>@"):
+                eng.parse_turn_model(bad)
+
+    def test_turn_end_without_the_model_raises(self):
+        e = eng.Engines.__new__(eng.Engines)
+        e._turn = None
+        with self.assertRaises(RuntimeError):
+            e.turn_end(np.zeros(16000, dtype=np.float32))
 
     def test_interrupted_result(self):
         expected = ('[interrupted by the owner; he has the turn]\n'
@@ -1392,6 +1563,14 @@ class TestCallAuthentication(HoldServiceCase):
             self.svc.enrol_voice(self.sess, "Talk to me for a bit.", NEVER_LEFT)
         self.assertIsNone(self.svc._authenticated_call)
         self.assertTrue(self.hear(self.near(0.86)).startswith("[speaker: unverified"))
+
+    def test_enrol_voice_takes_the_turn(self):
+        self.hear(FAKE_VOICE)
+        self.svc._turn = None
+        with mock.patch.object(spk, "enrol", lambda audio, segments, embed: spk.Enrolment(
+                FAKE_VOICE, 30.0, 10, {"min": 0.9, "median": 0.95, "dropped": 0})):
+            self.svc.enrol_voice(self.sess, "Talk to me for a bit.", NEVER_LEFT)
+        self.assertEqual(self.svc._turn[1].session_id, self.sess.speaker.session_id)
 
     def test_a_learning_error_leaves_the_reply_as_labelled(self):
         def broken(call, windows):

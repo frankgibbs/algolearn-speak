@@ -1,15 +1,17 @@
-# Turn taking: a model end of turn, and barge-in
+# Turn taking: a model end of turn
 
-Status 2026-12-05: designed and measured offline. Nothing in this document is
-built or deployed.
+Status 2026-12-05: the end of turn and its continuation (section 4) are built.
+Barge-in (section 5) is deferred by Frank's decision. The extended rule for
+the overstay (section 3.5) was measured offline and is not built.
 
-This document covers two changes to the speak daemon (`speak-telegram` on
+This document covers turn taking in the speak daemon (`speak-telegram` on
 patrick).
-- **End of turn.** A small model, Smart Turn v3, predicts from the owner's
-  voice that he has finished. A confident "finished" ends the turn after a
-  short beat of silence instead of today's fixed 2.0 s.
-- **Barge-in.** While Lester speaks, real speech from the owner stops playback
-  and the daemon listens, keeping what he said.
+- **End of turn (built).** A small model, Smart Turn v3.2, predicts from the
+  owner's voice that he has finished. A confident "finished" ends the turn
+  after 1.0 s of silence instead of today's fixed 2.0 s, and speech that
+  resumes within the old 2.0 s window continues the same turn.
+- **Barge-in (deferred).** Real speech from the owner stopping playback.
+  Section 5 records why it is not built.
 
 Companion documents, referenced and not repeated:
 - `docs/DESIGN_REMOTE_DAEMON.md` section 14 (latency: the 2.0 s silence wait
@@ -32,6 +34,29 @@ strictly alternating. Two changes replace it:
 His stated basis: a wrong end-of-turn guess must cost nothing, because he
 keeps talking and Lester yields.
 
+**DECISION (Frank, 2026-12-05, call): what is built.** After the measurements
+of section 3, Frank decided:
+1. **Build the early end of turn** with Smart Turn v3.2 on the CPU. It scores
+   once, 1.0 s into a silence, and ends the turn if p is at or above 0.95. The
+   2.0 s silence rule stays as the ceiling. A low score changes nothing.
+2. **A wrong early end loses nothing.** The ear stays open after a
+   model-ended turn. Speech that starts within 2.0 s of his last word
+   continues the same turn: Lester's reply is not played, and Claude gets his
+   continued words (section 4.3).
+3. **Do not build speech barge-in.** It is deferred, because the voiceprint
+   cannot verify on 1 s of speech and room sound would cause about 53 false
+   stops per playback hour (section 3.4). "hold on" and "let me interrupt"
+   stay exactly as they are.
+4. **Measure the overstay**, then measure an extended rule offline on the same
+   clips with real call noise. Build it only if its false-end rate is at or
+   under about 3% of replies; otherwise build only items 1 to 3. The result is
+   section 3.5: no variant met 3%, so only items 1 to 3 are built.
+
+Constraints Frank set with it: the model runs on the CPU and adds nothing
+meaningful to GPU 0; no new packages; no precision change to any model; no
+fallback, so a model load failure stops the daemon at startup instead of
+reverting to the 2.0 s rule.
+
 This is a decision, not a measured property of the system. Section 3 holds the
 measurements; section 4.3 is how the design makes a wrong guess cost nothing.
 
@@ -44,10 +69,10 @@ measurements; section 4.3 is how the design makes a wrong guess cost nothing.
   `min_silence_duration_ms = silence_seconds*1000` and `speech_pad_ms=300`.
 - The capture returns on the VAD's end event. `silence_seconds` is 2.0 on
   every call today.
-- `_SileroVad.silence()` (speak_telegram.py:414) gives the silence the end
-  event is counting, as (start sample, samples so far). The capture already
-  reads it after every block (speak_telegram.py:1655) for its log line at
-  :1651.
+- `_SileroVad.silence()` (speak_telegram.py) gives the silence the end
+  event is counting, as (start sample, samples so far). The capture
+  (`_capture`) already reads it after every block for its "capture: ..." log
+  line.
 
 **The incoming audio.** Incoming call frames are queued only while
 `_listening` or `_watching` is set (speak_telegram.py:652). `record` and
@@ -85,7 +110,7 @@ next op is dropped today.
 - `converse` then calls `_listen_after_interrupt` (:919), and
   `_interrupt_reply` returns the interruption with his words.
 
-Barge-in in section 5 reuses this whole path.
+The continuation in section 4.3 reuses this whole path.
 
 **Packages.** `onnxruntime` 1.31.0 is already installed: uv.lock has it as a
 dependency of faster-whisper. `transformers` is already a daemon dependency.
@@ -170,11 +195,13 @@ So about a quarter of real ends are scored "not finished". Those wait the full
   sees a false end.
 - That is why section 4.3 makes a false end lose no words.
 
-**Recommended setting: beat 0.8 s, threshold 0.95.**
-- About 1 reply in 21 sees a false end.
-- 59% of turns end 1.2 s sooner.
-- The mean saving is 0.71 s per reply, about 0.67 s after Smart Turn's 76 ms
-  on patrick.
+**Setting built (Frank's decision, section 1): beat 1.0 s, threshold 0.95.**
+- 2.1% of replies see a false end (CI 1.1-4.0%), about 1 in 48.
+- 60% of turns end 1.0 s sooner.
+- The mean saving is 0.60 s per reply (0.64 s in the section 3.5 run, which
+  also credits the overstays it ends), less Smart Turn's 76 ms on patrick.
+- The 0.8 s beat saves 0.11 s more per reply at more than twice the false
+  ends (4.7%).
 
 The full grid (beats 0.1 to 1.0 s, thresholds 0.5 to 0.98, both subsets, both
 paddings) is in `end_of_turn-*.json`.
@@ -208,8 +235,8 @@ hold VAD utterances during playback: length and leading pause, but no audio.
 | Share of playback that is VAD speech, per call over 1 min (542 calls) | median 0.4%, p75 4.7%, p90 21.5%, max 61% |
 | Calls over 1 min with no utterance at all | 109 (20%) |
 
-**Would-be barge-ins.** Applying the section 5 rule (leading pause of at least
-0.8 s, speech of at least L) to the same events:
+**Would-be barge-ins.** Applying the barge-in rule that was considered (leading
+pause of at least 0.8 s, speech of at least L) to the same events:
 
 | L | per playback hour | per call, playback minutes: median / p75 / p90 | calls with none |
 |---|---|---|---|
@@ -253,7 +280,69 @@ against the prints:
 - The "not Frank" set is small and was itself labelled by this embedder at
   chunk level, so its other-voice rate is not a reliable measure. Another
   voice in the room cannot be measured from kept data.
-- The design therefore puts no voiceprint gate on barge-in (section 5.2).
+- A voiceprint gate on barge-in is therefore not workable; this is one of the
+  reasons barge-in is deferred (section 5).
+
+### 3.5 The overstay, and an extended rule for it
+
+**The overstay.** The VAD can keep hearing "speech" after his last word (line
+noise, breath, room sound), so the 2.0 s silence starts late. Each kept clip
+(first word to last, by Whisper) was joined to the capture line logged just
+before it was saved, which gives the VAD's speech length and its final
+silence. Overstay = the VAD's speech, pre-roll included, minus the pre-roll
+and the clip. Ear open after the last word = overstay + final silence.
+
+316 clips joined (30 calls, 2026-12-02 19:59 to 2026-12-05 11:44, the same
+authenticated "Frank" set):
+
+| quantile | p10 | p25 | p50 | p75 | p90 | p95 | p99 |
+|---|---|---|---|---|---|---|---|
+| overstay | 0.16 s | 0.20 s | 0.24 s | 0.33 s | 0.90 s | 1.66 s | 3.35 s |
+| ear open after his last word | 2.18 s | 2.22 s | 2.26 s | 2.35 s | 2.92 s | 3.68 s | 5.37 s |
+
+| ear open longer than | replies | share |
+|---|---|---|
+| 2.5 s | 49 | 15.5% |
+| 3.0 s | 31 | 9.8% |
+| 4.0 s | 10 | 3.2% |
+| 5.0 s | 4 | 1.3% |
+
+- 14 of the 30 calls have a reply with the ear open over 3 s.
+- Every capture line reads "ended after 2.02s of silence": the long waits are
+  the VAD holding on after the last word, not the silence rule. The audio
+  after his last word is not kept, so what held the VAD cannot be heard
+  afterwards.
+- The overstay replies are not the noisy ones: their calls' median noise floor
+  is -60 dBFS against -45 dBFS for the rest.
+- The p50 overstay of 0.24 s is mostly the VAD's own `speech_pad_ms` of 0.3 s.
+
+**The extended rule.** Item 1 scores only inside a silence the VAD has found,
+so it cannot end a turn the VAD still hears as speech. The extended rule also
+scores at every whole 1.0 s of a "quiet run", where a block counts as quiet
+when Silero's probability is under 0.5, or (variants) when its level is more
+than d dB under the reply's median speech level. Scores are at least 0.3 s
+apart; threshold 0.95.
+
+Replay on 389 replies with call-noise padding, the same rng and clips as
+section 3.2. 21 replies had a VAD that did not end inside the 2.5 s tail
+(replayed overstays):
+
+| rule | false ends | rate | 95% CI | early true ends | mean saved | replayed overstays ended | scores per reply |
+|---|---|---|---|---|---|---|---|
+| **item 1 (built)** | **8** | **2.1%** | **1.0-4.0%** | **246** | **0.64 s** | **10 of 21** | **1.18** |
+| quiet = Silero under 0.5 | 14 | 3.6% | 2.2-5.9% | 273 | 0.68 s | 9 | 2.15 |
+| also 25 dB under speech | 17 | 4.4% | 2.7-6.9% | 270 | 0.69 s | 10 | 2.18 |
+| also 20 dB under speech | 20 | 5.1% | 3.4-7.8% | 271 | 0.70 s | 9 | 2.21 |
+| also 15 dB under speech | 18 | 4.6% | 2.9-7.2% | 274 | 0.72 s | 9 | 2.25 |
+
+**Result.** Every variant is over the 3% bar Frank set, for at most 0.08 s
+more saved per reply, and none ends more of the replayed overstays than item 1
+does. Under his decision the extended rule is not built. Item 1 alone already
+ends 10 of the 21 replayed overstays, because the model's score at the 1.0 s
+beat of a silence the VAD does find ends the turn before the noise matters.
+
+Rows: `overstay.json`, `overstay-rows.json`, `extended.json`,
+`extended-rows.json` (numbers only).
 
 ## 4. End of turn
 
@@ -268,7 +357,8 @@ each block, one step is added.
   (section 4.2): the last 8 s, zero-padded at the front.
 - **p at or above `SPEAK_END_OF_TURN_THRESHOLD`:** the capture returns now,
   exactly as on the VAD's end event. The audio is all blocks so far, and the
-  log line at :1651 says the turn was ended by the model. The link then opens
+  "capture: ..." log line says `ended by the turn model (p P)` where the
+  silence rule's says `ended after Zs of silence`. The link then opens
   the continuation (section 4.3).
 - **p below the threshold:** nothing changes. The capture waits for the VAD's
   2.0 s end event or for speech, as today.
@@ -278,10 +368,14 @@ Frames keep queueing in `_incoming` meanwhile and are read on the next loop
 pass, so no audio is lost.
 
 `max_seconds`, `start_timeout_seconds` and the 2.0 s `silence_seconds` keep
-their meaning. Every caller of `record` gets the model check (listen,
-converse, call, play_clip, and the capture after an interrupt) except
-`enrol_voice`. Its 45 s capture ends after 4 s of silence and is a recording,
-not a turn.
+their meaning. Every turn capture gets the model check (listen, converse,
+call, play_clip, the final play_set item, and the capture after an interrupt
+or a continuation): `SpeakService._listen` passes `turn=self.end_of_turn`.
+`enrol_voice` passes `turn=None`. Its 45 s capture ends after 4 s of silence
+and is a recording, not a turn.
+
+A scorer failure propagates out of the capture as an error of the op. There is
+no fallback to the 2.0 s wait.
 
 ### 4.2 The turn model is an engine
 
@@ -313,22 +407,31 @@ A false end is speech that resumes after the model ended the turn.
 **Mechanism.** It uses only the link's existing queue and flags.
 1. **Keep listening.** When the model ends a capture, the link records the
    continuation: the monotonic time the final silence began (`t_quiet`), the
-   last 0.5 s of blocks (the pre-roll), and the request's capture limits.
-   `_listening` stays set, so frames keep queueing with their arrival time
-   (speak_telegram.py:652-658).
+   capture's last 0.5 s of frames, and the capture's `silence_seconds` as
+   the window. `_listening` stays set, so frames keep queueing with their
+   arrival time (the frame handler in `_start`). The 0.5 s kept is the
+   silence before the end, since the beat is longer; the continued words'
+   own lead-in comes from the queued frames, which start at the model end.
    - The queue is bounded: frames stop queueing `silence_seconds +
      max_seconds` after `t_quiet`.
    - The continuation ends with the call (`_ended`).
-2. **The next voiced op resolves it first.** That is `speak`, `converse`,
-   `listen`, `play_clip` or `call` (call never opens a continuation). Before
-   it plays or opens the ear, it runs a fresh VAD (silence 2.0 s) over the
-   queued frames.
-   - **Wait out the window.** If fewer than 2.0 s have passed since `t_quiet`,
-     it first waits until then: playback never starts inside the window.
-   - **No speech start within 2.0 s of `t_quiet`:** the continuation is
-     dropped, the queue is emptied as today, and the op runs normally.
+2. **The next voiced op resolves it first** (`resolve_continuation`). That is
+   `speak`, `converse`, `listen`, `play_clip`, a `play_set` item or
+   `enrol_voice`, right after its call check and before `_take_turn`. It runs
+   a fresh VAD (the capture's `silence_seconds`) over the queued frames.
+   - **Wait out the window.** It reads frames until one arrived after
+     `t_quiet + silence_seconds`, or until that time has passed with the queue
+     empty: playback never starts inside the window.
+   - **No speech start within the window:** the continuation is dropped, the
+     ear closes, the queue is emptied as today, and the op runs normally.
    - **A speech start within the window:** the turn continued. The op plays
      nothing.
+   - **Another session's op** (the floor passed to a session other than the
+     one whose listen it was) drops it at once, unread: his words were for
+     the session that listened, and today's ear would have closed.
+   - `play`, `play_watched`, `watch_for` and a new `record` raise while a
+     continuation is open, so no path can play over it unresolved. The
+     captured chime (`queue_cue`) is exempt: it marks the end it follows.
 3. **What a continued turn returns.** The op returns the interruption of
    section 15, built by `_interrupted`:
    - `command: "interrupted"`;
@@ -343,6 +446,15 @@ A false end is speech that resumes after the model ended the turn.
    itself open a continuation.
 4. **`listen` with a continued turn** returns his continued words as its
    reply. It plays no beep; there is nothing unspoken.
+5. **A clip** (`play_clip`, or a `play_set` item without an intro) is not
+   played. The reply is an interrupt at 0.0 s of the clip, marked `continued`
+   (`REPLY_CONTINUED`), with his words. A `play_set` item with an intro
+   returns the intro as unspoken, as in 3.
+
+The client renders these as "[his turn continued before this was played;
+nothing was spoken; he has the turn]" and "[his turn continued before the
+N s clip was played; it was not played; he has the turn]". The protocol
+version is unchanged: an older client renders them as an interrupt.
 
 **What a false end still costs** (consequences of the design, not
 measurements):
@@ -353,92 +465,44 @@ measurements):
 - Claude may act on the partial instruction before that next op arrives.
 - The captured chime plays at the false end, while he is still mid-thought.
 
-## 5. Barge-in
+## 5. Barge-in: deferred
 
-### 5.1 The rule
+**DECISION (Frank, 2026-12-05, call): speech barge-in is not built.** Playback
+stops on the owner's voice only through the command phrases, exactly as
+before: "hold on" holds, "let me interrupt" gives him the turn
+(DESIGN_REMOTE_DAEMON.md section 15), and "continue" resumes.
 
-**When it cuts.** `_Watcher` gains one cut beside the command phrases, while
-playing only (`mode == "playing"`). It acts on an utterance that:
-- follows a pause of at least `WATCH_LEADING_SILENCE_SECONDS` (0.8 s), as a
-  command must; and
-- has lasted `SPEAK_BARGE_IN_SECONDS` of VAD speech.
+The reasons, from section 3.4:
+- **The voiceprint cannot verify on 1 s of speech.** At 1.0 s, 60% of Frank's
+  own windows reach the 0.80 reject score and 39% of "not Frank" windows do
+  too. A gate there would stop 4 in 10 of his own barge-ins and still pass
+  about 4 in 10 other voices.
+- **Room sound would stop Lester about 53 times per playback hour.** That is
+  the count of utterances of 1.0 s or more after a 0.8 s pause during the
+  48.1 playback hours of call events, none of which was an attempt to
+  interrupt.
+- **Echo is not measured.** No audio from during playback is kept, and the
+  DESIGN_INTERRUPT.md 8.1 echo gate has not been run.
 
-It cuts as soon as the utterance reaches that length, in `_block`, not at the
-utterance's end. A cough (under the minimum) does not cut. Neither does a word
-run on from the owner's previous words (no leading pause).
-
-**What happens on a cut.**
-1. `play_watched` cuts through `_cut` (speak_telegram.py:1543) with the new
-   command `barge_in`. `playback_cut` records it.
-2. The outcome carries the utterance so far: its blocks, pre-roll included.
-3. `_speak` returns the interruption from `_interrupted` with
-   `during: "playing"`, as for "let me interrupt".
-4. The op calls `_listen_after_interrupt`. Its capture starts on the
-   utterance so far and continues on live frames with no ear-open beep, so his
-   first words are not lost.
-5. The reply is `_interrupt_reply`: the unspoken text, plus his words
-   labelled.
-
-**What does not change.**
-- The command phrases keep their meaning and priority. An utterance that
-  qualifies for both is the command, because a command candidate ends within
-  2.0 s and a barge-in at 1.0 s comes first only when the utterance is still
-  going.
-- While held (`watch_for`) there is no barge-in. "continue" and "let me
-  interrupt" already cover that state.
-
-**Recommended `SPEAK_BARGE_IN_SECONDS`: 1.0 s.**
-- It is above the median utterance (0.88 s), so most backchannels ("okay",
-  "sorry", "so") end before it.
-- It is short enough that playback stops about 1 s into a real interruption.
-- Measured exposure, section 3.4: 53 stops per playback hour as the room
-  behaved. The median call has none; the busiest tenth has one every 22 s of
-  playback.
-- 1.5 s would lower that to 39 per hour.
-
-### 5.2 What protects against false stops
-
-- **A cough or click:** the 1.0 s minimum.
-- **Lester's echo:** not measured (section 3.4). Barge-in is enabled only on a
-  phone setup that passed the DESIGN_INTERRUPT.md 8.1 gate: incoming
-  `rms_dbfs` while Lester speaks within 3 dB of the silent baseline.
-  - On a setup that fails, the gate's report names foovox's envelope
-    technique (DESIGN_INTERRUPT.md 9). The daemon holds the exact PCM it plays
-    in `_outgoing`.
-- **Another voice in the room:** no gate separates it on a 1 s snippet
-  (section 3.4). What protects the owner is the label.
-  - The barged-in words go to Claude labelled.
-  - A "not Frank" label means "just conversation" under the speak MCP's
-    standing instructions, and the unspoken text comes back with it.
-  - So a false stop is recoverable without lost content. It is not prevented.
-- **The residual risk, stated plainly.**
-  - DESIGN_INTERRUPT.md requirement 1 (talking to someone in the room must not
-    interrupt) is not met by barge-in. Room talk of 1 s or more after a pause
-    stops Lester.
-  - That requirement dates from 2026-10-16. The 2026-12-05 decision in section
-    1 asks for barge-in on real speech from Frank, and the measurements show
-    the daemon cannot tell real speech from Frank apart from room talk within
-    the first second.
-
-### 5.3 Pump health
-
-The cut is the existing `_stream_cut` path, which has run since Release 2. The
-check at the cut is one comparison per 32 ms block, already in the watch loop.
-DESIGN_INTERRUPT.md 8.2's `pump_stall` check applies unchanged after the
-build.
+The measured rule that was considered (cut on 1.0 s of VAD speech after a
+0.8 s pause, words kept through `_listen_after_interrupt`) is in this
+document's history at commit 0aa4e98.
 
 ## 6. Settings
 
-All four are required, with no defaults, set in docker-compose.yml like the
+All three are required, with no defaults, set in docker-compose.yml like the
 others (CLAUDE.md, "Daemon configuration"). Startup validates them and refuses
 a bad value.
 
 | Setting | Value | Meaning |
 |---|---|---|
 | `SPEAK_END_OF_TURN_MODEL` | `pipecat-ai/smart-turn-v3@f766f81d3cfdf7737ac64aad813d91bbfd56bf93:smart-turn-v3.2-cpu.onnx` | The turn model: repo, revision and file |
-| `SPEAK_END_OF_TURN_BEAT` | `0.8` | Seconds of silence before the model is asked, from 0.1 up to below the listen's `silence_seconds` |
-| `SPEAK_END_OF_TURN_THRESHOLD` | `0.95` | The model's probability at or above which the turn ends |
-| `SPEAK_BARGE_IN_SECONDS` | `1.0` | Speech after a pause that stops playback, at least `WATCH_MIN_UTTERANCE_SECONDS` |
+| `SPEAK_END_OF_TURN_BEAT` | `1.0` | Seconds of silence before the model is asked, from 0.1 up to below the default listen `silence_seconds` (2.0) |
+| `SPEAK_END_OF_TURN_THRESHOLD` | `0.95` | The model's probability at or above which the turn ends; above 0, at most 1 |
+
+The model spec must name a 40-hex commit revision and an `.onnx` file
+(`parse_turn_model`, speak_engines.py). A listen whose own `silence_seconds`
+is at or under the beat never reaches the model: the VAD ends it first.
 
 The continuation window is the listen's `silence_seconds` (2.0). It is not a
 setting of its own.
@@ -452,38 +516,53 @@ reaches Loki. Words are in an event only while debug is on
 | Event | Fields | What it verifies |
 |---|---|---|
 | `end_of_turn` (each silence that reached the beat) | `p`, `beat_ms`, `threshold`, `decision` (`end` or `wait`), `infer_ms`, `speech_ms` | Live score distribution and model latency |
-| `turn_continued` (a continuation's speech start) | `gap_ms` (from `t_quiet`), `op` (the op that resolved it) | **The live false-end rate**: `turn_continued` / `end_of_turn` with `decision: end`. Offline: 4.7% of replies |
-| `continuation_dropped` | `waited_ms` (time the op waited for the window) | That playback waited for the window; how often |
-| `playback_cut` with `command: "barge_in"` | the existing fields, plus `length_ms` and `leading_silence_ms` | **The live barge-in rate** per playback hour; offline exposure 53 per hour |
-| the reply's existing speaker label event | `label` | Barge-ins whose words were labelled "not Frank": the measured other-voice stop rate |
+| `turn_continued` (a continuation's speech start) | `gap_ms` (from `t_quiet`), `op` (the op that resolved it) | **The live false-end rate**: `turn_continued` / `end_of_turn` with `decision: end`. Offline: 2.1% of replies |
+| `continuation_dropped` | `waited_ms` (time the op waited for the window), `op`, `own`, `reason`: `no_speech`, `other_session`, `call_ended` (the call ended with it open), or `op_failed` (the op that resolved a continued turn failed before hearing it; the next op drops it) | That playback waited for the window; how often another session's op dropped one. With `turn_continued`, every model end is accounted for |
+| `end_of_turn` with `decision: error` | `error`, `beat_ms` | A scorer failure; the op fails with it |
 
-The "capture: ..." line (speak_telegram.py:1651) adds `ended by the turn
-model (p P)` or `ended by silence`.
+Log lines (speak_telegram.py, logger `speak.telegram`):
+- `capture: Xs of speech, first speech Ys after the ear opened, ended by the
+  turn model (p P) after Zs of silence (beat 1.0, threshold 0.95, N ms;
+  silence_seconds 2.0)`: a model end.
+- `capture: turn model p P after Zs of silence, under 0.95: waiting (N ms)`: a
+  low score; the turn goes on to the silence rule.
+- `capture: ... ended after Zs of silence (silence_seconds S)`: the silence
+  rule, worded as before.
+- `end of turn: his speech continued Gs after the silence began; OP hears the
+  rest and plays nothing` and `end of turn: no speech within 2.0s of the
+  silence; OP runs (waited N ms)`.
+- At startup: `end-of-turn model SPEC loaded from PATH; warm-up p P in N ms`
+  and the engines-ready line with `turn=SPEC on the CPU`.
 
-The time saved is the existing 14.4 measure: the capture's "ended after Zs of
+A chime echo or a breath right after a model end can read as a speech start
+inside the window. Lester's reply is then not played, and if the resumed
+capture hears no speech he waits up to the start timeout (45 s) in silence
+before the low cue. `turn_continued` with a small `gap_ms` and no words in the
+reply is the sign to look for.
+
+The time saved is the existing measure (DESIGN_REMOTE_DAEMON.md 14.4): the
+capture line's "ended by the turn model ... after Zs" or "ended after Zs of
 silence" over the replies of a day.
 
 ## 8. Order of work
 
-1. **Build the end of turn and the continuation (section 4).**
-   - Tests: unit tests with a stub turn model and a scripted VAD for both
-     outcomes at the beat, a continuation that resumes, and a continuation
-     that is dropped.
-   - Re-run `scripts/turn_taking_experiment.py` against the built scorer,
-     which must reproduce section 3.2.
-2. **Run the DESIGN_INTERRUPT.md 8.1 echo gate** on every setup the owner
-   uses.
-3. **Build barge-in (section 5)** for the setups that passed.
-   - Tests: a scripted utterance at 0.9 s (no cut), at 1.0 s (cut, utterance
-     kept), and without a leading pause (no cut).
-4. After each deploy, read section 7's events for a day of calls and compare
-   them with section 3.
+1. **Built: the end of turn and the continuation (section 4).**
+   - Unit tests with a stub turn model and the scripted VAD: an end at the
+     beat, a low score that waits, one score per silence, a scorer failure
+     that propagates, a continuation that resumes, one that is dropped, one
+     dropped unread for another session, and playback refused over an open
+     continuation. Service tests for each op's continued reply, settings
+     validation, and the client's wording.
+2. **After the deploy, read section 7** for a day of calls: the live
+   `end_of_turn` score distribution and `infer_ms`, and `turn_continued`
+   against `decision: end`, compared with section 3.2's 2.1%.
+3. Barge-in stays deferred (section 5).
 
 ## 9. What does not change
 
 - One STT, one TTS, one VAD (CLAUDE.md "Rules"). The turn model is not a
   second VAD: it runs only inside a silence the VAD has already found.
 - The 2.0 s silence remains the end of every turn the model does not end.
-- The command phrases, holds, quiet hours, the opener, cues, speaker labels,
-  mood and reply clips.
+- The command phrases ("hold on", "continue", "let me interrupt"), holds,
+  quiet hours, the opener, cues, speaker labels, mood and reply clips.
 - Nothing new runs on GPU 0.

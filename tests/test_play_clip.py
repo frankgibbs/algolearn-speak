@@ -419,6 +419,10 @@ class TestPlayClipClient(unittest.TestCase):
                          f"[interrupted by the owner after 2.0s of the 5.9s clip; he has the turn]\nstop{proto.AUDIO_NOTE}")
         silent = {k: v for k, v in cut.items() if k != "text"}
         self.assertIn("he said nothing after interrupting", client._play_clip_result(silent))
+        continued = {**cut, "played_seconds": 0.0, proto.REPLY_CONTINUED: True}   # docs/DESIGN_TURN_TAKING.md 4.3
+        self.assertEqual(client._play_clip_result(continued),
+                         "[his turn continued before the 5.9s clip was played; it was not played; he has the turn]\n"
+                         f"stop{proto.AUDIO_NOTE}")
 
     def test_the_tool_doc_states_the_limits_in_force(self):
         doc = client.play_clip.__doc__

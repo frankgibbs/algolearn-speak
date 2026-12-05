@@ -1,0 +1,69 @@
+{
+ "replies": 389,
+ "beat": 1.0,
+ "threshold": 0.95,
+ "reuse_s": 0.3,
+ "vad_did_not_end_in_tail": 21,
+ "rules": {
+  "item1": {
+   "false_end_replies": 8,
+   "false_end_rate": 0.02056555269922879,
+   "false_end_ci95": [
+    0.010456792460867401,
+    0.04005109672398471
+   ],
+   "true_end_early": 246,
+   "mean_saved_s": 0.6442204724409449,
+   "tail_overstays_ended": 10,
+   "scores_per_reply_mean": 1.1773778920308484
+  },
+  "ext_doubt": {
+   "false_end_replies": 14,
+   "false_end_rate": 0.03598971722365039,
+   "false_end_ci95": [
+    0.021557122823668007,
+    0.05949742944370896
+   ],
+   "true_end_early": 273,
+   "mean_saved_s": 0.684288,
+   "tail_overstays_ended": 9,
+   "scores_per_reply_mean": 2.154241645244216
+  },
+  "ext_25": {
+   "false_end_replies": 17,
+   "false_end_rate": 0.043701799485861184,
+   "false_end_ci95": [
+    0.02746141965008905,
+    0.06886646415855036
+   ],
+   "true_end_early": 270,
+   "mean_saved_s": 0.6926236559139786,
+   "tail_overstays_ended": 10,
+   "scores_per_reply_mean": 2.1799485861182517
+  },
+  "ext_20": {
+   "false_end_replies": 20,
+   "false_end_rate": 0.05141388174807198,
+   "false_end_ci95": [
+    0.03352572770471143,
+    0.0780754876451904
+   ],
+   "true_end_early": 271,
+   "mean_saved_s": 0.7020813008130082,
+   "tail_overstays_ended": 9,
+   "scores_per_reply_mean": 2.2056555269922877
+  },
+  "ext_15": {
+   "false_end_replies": 18,
+   "false_end_rate": 0.04627249357326478,
+   "false_end_ci95": [
+    0.029466905615314253,
+    0.07195208870707928
+   ],
+   "true_end_early": 274,
+   "mean_saved_s": 0.7158059299191374,
+   "tail_overstays_ended": 9,
+   "scores_per_reply_mean": 2.2493573264781492
+  }
+ }
+}

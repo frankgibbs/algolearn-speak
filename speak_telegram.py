@@ -93,6 +93,10 @@ MAX_LAG_EVENTS = 20   # pump_stall events per call, so a stalled call cannot flo
 STREAM_STEP_TIMEOUT = 5.0   # play_stream: one loop round-trip to open, queue into, or stop a stream
 
 TIMEOUT = object()   # record(): nobody spoke within start_timeout_seconds; watch_for(): no command in time
+# The model end of turn (docs/DESIGN_TURN_TAKING.md 4.1, 4.3, 7): call events.
+END_OF_TURN_EVENT = "end_of_turn"                    # a silence reached the beat and the turn model scored it
+TURN_CONTINUED_EVENT = "turn_continued"              # his speech resumed within the window after a model end
+CONTINUATION_DROPPED_EVENT = "continuation_dropped"  # it did not: the next op ran normally
 CLIENT_LEFT = object()   # watch_for(): the request's client went away during the hold
 
 
@@ -152,6 +156,27 @@ class PlayOutcome:
 class _Hit:
     command: str
     utterance_end: float   # monotonic arrival time of the frame that ended the utterance
+
+
+@dataclasses.dataclass(frozen=True)
+class EndOfTurn:
+    """The model end of turn (DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.1). Once
+    a silence after speech reaches `beat_seconds`, `score` (Engines.turn_end: the capture so far,
+    16 kHz float32, -> the probability that he has finished) is asked once for that silence; at or
+    above `threshold` the capture ends there. Below it nothing changes: the VAD's silence still
+    ends the turn."""
+    score: Callable[[np.ndarray], float]
+    beat_seconds: float
+    threshold: float
+
+
+@dataclasses.dataclass(frozen=True)
+class _Continuation:
+    """A capture the turn model ended (docs/DESIGN_TURN_TAKING.md 4.3): the ear stays open, and
+    speech that starts within `window` seconds of `t_quiet` continues that turn."""
+    t_quiet: float     # monotonic arrival time at which the final silence began
+    window: float      # the capture's silence_seconds: what today's silence rule would have waited
+    pre_roll: tuple[tuple[float, bytes], ...]   # the capture's last PRE_ROLL_SECONDS of frames
 
 
 class _VadFeed:
@@ -569,6 +594,12 @@ class TelegramLink:
         self._incoming: queue.Queue[tuple[float, bytes]] = queue.Queue()   # (monotonic arrival, frame)
         self._listening = False
         self._watching = False   # play_watched / watch_for: the owner's frames are queued during playback too
+        # The model end of turn (docs/DESIGN_TURN_TAKING.md 4.3): a capture the turn model ended
+        # leaves the ear open (_listening stays set) until resolve_continuation; frames stop
+        # queueing at _listen_until. A continued turn's frames wait in _carried for record(resume=True).
+        self._continuation: _Continuation | None = None
+        self._carried: list[tuple[float, bytes]] | None = None
+        self._listen_until: float | None = None
         self.events = CallEventLog()
         self._incoming_seen = False
         self._call_id: str | None = None
@@ -649,11 +680,12 @@ class TelegramLink:
                     if self._state == CONNECTED:
                         for f in update.frames:
                             self._in_stats.add(f.frame)
-                    if self._listening or self._watching:
+                    now = time.monotonic()
+                    until = self._listen_until   # an open continuation's bound (design 4.3)
+                    if self._watching or (self._listening and (until is None or now <= until)):
                         if not self._incoming_seen:
                             self._incoming_seen = True
                             self._event("first_incoming_frame", during="listen" if self._listening else "watch")
-                        now = time.monotonic()
                         for f in update.frames:
                             self._incoming.put((now, f.frame))
                 elif update.chat_id == self._user_id and update.direction & Direction.OUTGOING \
@@ -892,6 +924,12 @@ class TelegramLink:
         self._event("ended", reason=reason, duration_s=round(time.monotonic() - self._call_t0, 3),
                     pulse_send_failures=self._pulse_failures)
         self._ended.set()
+        if self._continuation is not None or self._carried is not None:   # observed, not lost (design 7)
+            self._event(CONTINUATION_DROPPED_EVENT, waited_ms=0, op=None, own=None, reason="call_ended")
+            log.info("end of turn: the call ended with the continuation open")
+        self._continuation = None   # a continuation ends with its call (design 4.3)
+        self._carried = None
+        self._listen_until = None
         self._listening = False
         self._watching = False
         self._stop_stats()
@@ -997,6 +1035,11 @@ class TelegramLink:
             self._generation += 1
             self._end_reason = None
             self._ended.clear()
+            # no continuation survives into a new call, even one set while the last call was ending
+            self._continuation = None
+            self._carried = None
+            self._listen_until = None
+            self._listening = False
             self._incoming_seen = False
             self._accepted = False
             self._phase = "opener"
@@ -1260,6 +1303,7 @@ class TelegramLink:
         which comes with it. Both None: a cue, no pulse."""
         if (speech_from is None) != (pulse_colour is None):
             raise ValueError("speech_from and pulse_colour go together: both for speech, neither for a cue")
+        self._require_resolved("play")
         if pulse_colour is not None:
             check_pulse_colour(pulse_colour)
         pcm = to_call_pcm(audio, rate)
@@ -1403,6 +1447,7 @@ class TelegramLink:
         speech_stream_done, and propagates. Raises RuntimeError if `segments` is empty. The
         speech pulses the case lights in `pulse_colour`."""
         check_pulse_colour(pulse_colour)
+        self._require_resolved("play_stream")
         self._run(self._stream_begin(pulse_colour), STREAM_STEP_TIMEOUT, "starting streamed playback")
         samples = 0
         queued_seconds = 0.0
@@ -1495,6 +1540,7 @@ class TelegramLink:
         speech_stream_done and propagates, as play_stream. The speech pulses the case lights in
         `pulse_colour`."""
         check_pulse_colour(pulse_colour)
+        self._require_resolved("play_watched")
         self._run(self._stream_begin(pulse_colour), STREAM_STEP_TIMEOUT, "starting watched playback")
         marks: list[tuple[object, int]] = []   # (tag, cumulative call-PCM bytes at its end)
         total = 0
@@ -1572,6 +1618,7 @@ class TelegramLink:
         call_ended, client_left or error)."""
         if self._state != CONNECTED:
             raise CallEnded("no connected Telegram call")
+        self._require_resolved("watch_for")
         while not self._incoming.empty():
             self._incoming.get_nowait()
         t0 = time.monotonic()
@@ -1605,23 +1652,49 @@ class TelegramLink:
     # ------------------------------------------------------------ audio in
 
     def record(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float,
-               cue: np.ndarray | None, cue_rate: int):
+               cue: np.ndarray | None, cue_rate: int, *, turn: EndOfTurn | None, resume: bool = False):
         """Play the ear-open `cue`, then capture the owner until `silence_seconds` of quiet
         after speech (Silero VAD), or `max_seconds` after his speech started. Returns 16 kHz float32,
-        or TIMEOUT if nobody spoke within `start_timeout_seconds`. Raises CallEnded."""
-        if cue is not None and len(cue):
-            self.play(cue, cue_rate)
+        or TIMEOUT if nobody spoke within `start_timeout_seconds`. Raises CallEnded.
+
+        `turn` (docs/DESIGN_TURN_TAKING.md 4.1): the model end of turn, which can end the capture
+        sooner and then opens a continuation; None for a recording that is not a turn (the
+        enrolment). `resume` (4.3): resolve_continuation() found that his speech continued the
+        turn; the capture starts on the frames it carried and keeps the queue, and `cue` must be
+        None (the ear never closed)."""
+        if resume:
+            if cue is not None:
+                raise ValueError("a resumed capture plays no cue: the ear never closed")
+            carried, self._carried = self._carried, None
+            if carried is None:
+                raise RuntimeError("record(resume=True) without a continued turn (resolve_continuation)")
+        else:
+            self._require_resolved("record")
+            carried = []
+            if cue is not None and len(cue):
+                self.play(cue, cue_rate)
         if self._state != CONNECTED:
             raise CallEnded("no connected Telegram call")
-        while not self._incoming.empty():
-            self._incoming.get_nowait()
+        if not resume:
+            while not self._incoming.empty():
+                self._incoming.get_nowait()
+        self._listen_until = None
         self._listening = True
         try:
-            return self._capture(max_seconds, silence_seconds, start_timeout_seconds)
+            return self._capture(max_seconds, silence_seconds, start_timeout_seconds, turn, carried)
         finally:
-            self._listening = False
+            if self._continuation is None:   # a model end keeps the ear open (design 4.3)
+                self._listening = False
 
-    def _capture(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float):
+    def _require_resolved(self, what: str) -> None:
+        """Playback or a new capture never starts over an open continuation (design 4.3): the op
+        resolves it first. The captured chime (queue_cue) is exempt: it marks the end it follows."""
+        if self._continuation is not None or self._carried is not None:
+            raise RuntimeError(f"{what} with an unresolved end-of-turn continuation: "
+                               "resolve_continuation() runs first (docs/DESIGN_TURN_TAKING.md 4.3)")
+
+    def _capture(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float,
+                 turn: EndOfTurn | None, carried: list[tuple[float, bytes]]):
         vad = self._vad_factory(silence_seconds)
         feed = _VadFeed(vad)
         blocks: list[np.ndarray] = []
@@ -1629,34 +1702,144 @@ class TelegramLink:
         fed = 0                         # samples given to the VAD, its own count
         speech_at = 0                   # fed when the start event came
         quiet: tuple[int, int] | None = None   # vad.silence() after the previous block
+        scored: int | None = None       # the start sample of the silence the turn model last scored
+        # The last PRE_ROLL_SECONDS of frames, the pre-roll of a continuation (design 4.3).
+        recent: collections.deque[tuple[float, bytes]] = collections.deque()
+        recent_bytes = 0
+        pending = collections.deque(carried)   # a continued turn's frames come first
         t_open = time.monotonic()
         while True:
             if self._ended.is_set():
                 raise CallEnded("the Telegram call ended during listen")
-            try:
-                _t, raw = self._incoming.get(timeout=0.5)
-            except queue.Empty:
-                raw = None
+            if pending:
+                t, raw = pending.popleft()
+            else:
+                try:
+                    t, raw = self._incoming.get(timeout=0.5)
+                except queue.Empty:
+                    t, raw = time.monotonic(), None
+            if raw is not None:
+                recent.append((t, raw))
+                recent_bytes += len(raw)
+                while recent_bytes - len(recent[0][1]) >= PRE_ROLL_SECONDS * CALL_RATE * CALL_CHANNELS * 2:
+                    recent_bytes -= len(recent.popleft()[1])
             for block, event in (feed.blocks(raw) if raw is not None else ()):
                 blocks.append(block)
                 fed += len(block)
                 if event and "start" in event and not speaking:
                     speaking = True
                     speech_at = fed
-                    t_speech = time.monotonic()
+                    t_speech = t   # arrival time: a continued turn's frames were queued earlier
                     blocks = blocks[-int(PRE_ROLL_SECONDS * VAD_RATE / VAD_BLOCK):]
                 if event and "end" in event and speaking:
                     if quiet is None:   # the VAD ended speech outside a silence it reported
                         raise RuntimeError("the VAD ended speech without a silence before it")
-                    log.info("capture: %.2fs of speech, first speech %.2fs after the ear opened, ended after "
-                             "%.2fs of silence (silence_seconds %.1f)", (quiet[0] - speech_at) / VAD_RATE,
+                    log.info("capture: %.2fs of speech, first speech %.2fs after the ear opened, ended "
+                             "after %.2fs of silence (silence_seconds %.1f)", (quiet[0] - speech_at) / VAD_RATE,
                              speech_at / VAD_RATE, (fed - quiet[0]) / VAD_RATE, silence_seconds)
                     return np.concatenate(blocks)
                 quiet = vad.silence() if speaking else None
-            elapsed = time.monotonic() - t_open
-            if not speaking and elapsed > start_timeout_seconds:
+                if (turn is not None and quiet is not None and quiet[0] != scored
+                        and quiet[1] >= turn.beat_seconds * VAD_RATE):
+                    scored = quiet[0]   # once per silence: speech resets it to a new start sample
+                    audio = np.concatenate(blocks)
+                    if self._turn_ended(turn, audio, quiet, speech_at, silence_seconds):
+                        if self._ended.is_set():   # the call ended during the score: no continuation
+                            raise CallEnded("the Telegram call ended during the capture")
+                        t_quiet = t - quiet[1] / VAD_RATE
+                        self._continuation = _Continuation(t_quiet, silence_seconds, tuple(recent))
+                        self._listen_until = t_quiet + silence_seconds + max_seconds   # the queue's bound
+                        return audio
+            if not speaking and time.monotonic() - t_open > start_timeout_seconds:
                 return TIMEOUT
             # max_seconds counts from the start of speech (owner decision 2026-12-02, design 12.7:
             # it counted from the ear opening plus the start timeout, so an enrolment ran to 98 s).
-            if speaking and time.monotonic() - t_speech > max_seconds:
+            if speaking and t - t_speech > max_seconds:
                 return np.concatenate(blocks)
+
+    def _turn_ended(self, turn: EndOfTurn, audio: np.ndarray, quiet: tuple[int, int], speech_at: int,
+                    silence_seconds: float) -> bool:
+        """The turn model's one score of this silence (design 4.1), recorded as END_OF_TURN_EVENT.
+        True: it ends the turn now. A scorer failure propagates (no silent 2 s wait instead)."""
+        t0 = time.perf_counter()
+        try:
+            p = float(turn.score(audio))
+        except Exception as e:
+            self._event(END_OF_TURN_EVENT, decision="error", error=f"{type(e).__name__}: {e}",
+                        beat_ms=round(quiet[1] / VAD_RATE * 1000))
+            raise
+        infer_ms = round((time.perf_counter() - t0) * 1000, 1)
+        end = p >= turn.threshold
+        self._event(END_OF_TURN_EVENT, p=round(p, 4), beat_ms=round(quiet[1] / VAD_RATE * 1000),
+                    threshold=turn.threshold, decision="end" if end else "wait", infer_ms=infer_ms,
+                    speech_ms=round((quiet[0] - speech_at) / VAD_RATE * 1000))
+        if end:
+            log.info("capture: %.2fs of speech, first speech %.2fs after the ear opened, ended by the turn model "
+                     "(p %.3f) after %.2fs of silence (beat %.1f, threshold %.2f, %.0f ms; silence_seconds %.1f)",
+                     (quiet[0] - speech_at) / VAD_RATE, speech_at / VAD_RATE, p, quiet[1] / VAD_RATE,
+                     turn.beat_seconds, turn.threshold, infer_ms, silence_seconds)
+        else:
+            log.info("capture: turn model p %.3f after %.2fs of silence, under %.2f: waiting (%.0f ms)",
+                     p, quiet[1] / VAD_RATE, turn.threshold, infer_ms)
+        return end
+
+    def resolve_continuation(self, op: str, *, own: bool) -> bool:
+        """Before `op` plays anything or opens the ear (docs/DESIGN_TURN_TAKING.md 4.3). No open
+        continuation: False at once. `own` False (another session's op: his words were for the
+        session that listened) drops it unread. Otherwise a fresh VAD (window seconds of silence) reads the
+        frames queued since the model ended the capture, waiting until the window has passed:
+        a speech start in a frame that arrived within `window` of t_quiet means his turn
+        continued. Then True: TURN_CONTINUED_EVENT, and the next record(resume=True) starts on
+        those frames, the capture's pre-roll first. Else False: CONTINUATION_DROPPED_EVENT,
+        the ear closes and the queue is emptied as before. Raises CallEnded."""
+        if self._carried is not None:
+            # a previous op resolved a continued turn and failed before it heard the rest: its
+            # frames are not this op's turn; recorded and dropped, never replayed
+            self._carried = None
+            self._listen_until = None
+            self._listening = False
+            while not self._incoming.empty():
+                self._incoming.get_nowait()
+            self._event(CONTINUATION_DROPPED_EVENT, waited_ms=0, op=op, own=own, reason="op_failed")
+            log.warning("end of turn: a continued turn was never heard (the op that resolved it failed); "
+                        "%s drops it", op)
+        c = self._continuation
+        if c is None:
+            return False
+        deadline = c.t_quiet + c.window
+        frames: list[tuple[float, bytes]] = []
+        t_wait = time.monotonic()
+        feed = _VadFeed(self._vad_factory(c.window)) if own else None
+        while feed is not None:
+            if self._ended.is_set():
+                raise CallEnded(f"the Telegram call ended before {op}")
+            try:
+                t, raw = self._incoming.get(timeout=0.05)
+            except queue.Empty:
+                if time.monotonic() > deadline:
+                    break
+                continue
+            if t > deadline:
+                break
+            frames.append((t, raw))
+            if any(event and "start" in event for _block, event in feed.blocks(raw)):
+                self._continuation = None
+                self._carried = [*c.pre_roll, *frames]
+                if self._ended.is_set():   # _on_ended ran during the VAD: nothing to carry
+                    self._carried = None
+                    raise CallEnded(f"the Telegram call ended before {op}")
+                self._event(TURN_CONTINUED_EVENT, gap_ms=round((t - c.t_quiet) * 1000), op=op)
+                log.info("end of turn: his speech continued %.2fs after the silence began; %s hears the rest "
+                         "and plays nothing", t - c.t_quiet, op)
+                return True
+        self._continuation = None
+        self._listen_until = None
+        self._listening = False
+        while not self._incoming.empty():
+            self._incoming.get_nowait()
+        waited_ms = round((time.monotonic() - t_wait) * 1000)
+        self._event(CONTINUATION_DROPPED_EVENT, waited_ms=waited_ms, op=op, own=own,
+                    reason="no_speech" if own else "other_session")
+        log.info("end of turn: %s; %s runs (waited %d ms)", f"no speech within {c.window:.1f}s of the silence"
+                 if own else "another session's op", op, waited_ms)
+        return False

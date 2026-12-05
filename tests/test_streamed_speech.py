@@ -26,7 +26,7 @@ def NEVER_LEFT() -> bool:   # noqa: N802 - the request's client stays
 
 CHIME = len(d.chime_pcm())
 EAR_OPEN = len(d.cue_pcm(880.0, 0.5, 0.5, 0.2))
-SETTINGS = {"SPEAK_QUIET_HOURS": "22:00-07:00", "quiet_window": (1320, 420),
+SETTINGS = {"SPEAK_QUIET_HOURS": "22:00-07:00", "quiet_window": (1320, 420), "SPEAK_END_OF_TURN_BEAT": 1.0, "SPEAK_END_OF_TURN_THRESHOLD": 0.95, 
             "tz": None, "phrases": {"hold on": "hold", "continue": "resume"}}
 
 
@@ -36,6 +36,9 @@ class FakeEngines:
     def __init__(self, log: list) -> None:
         self.log = log
         self.fail_after: int | None = None   # raise after this many segments
+
+    def turn_end(self, audio):   # only the real link asks the turn model
+        raise AssertionError("turn_end called through a fake link")
 
     def voice_pack(self, blend):
         return eng.blend_key(blend)
@@ -113,7 +116,10 @@ class FakeLink:
         self.log.append(("stream_done",))
         return tg.PlayOutcome(None, samples, None, samples / rate)
 
-    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
+    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+        return False
+
+    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         self.log.append(("record", len(cue)))
         if self.drop_after_record:   # the owner said their piece and hung up
             self._state = tg.NONE

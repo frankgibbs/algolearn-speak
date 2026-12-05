@@ -90,7 +90,7 @@ import speak_protocol as proto
 import speak_speakers as spk
 import speak_telegram as tg
 from speak_engines import (SPEAKER_MODEL, SPEAKER_REVISION, STT_RATE, TTS_RATE, WHISPER_DEVICE, Engines, Voice,
-                           split_sentences)
+                           parse_turn_model, split_sentences)
 from speak_personas import PersonaStore
 from speak_tone import chime_pcm, cue_pcm, switch_pcm
 
@@ -106,7 +106,9 @@ REQUIRED_SPEAK_ENV = ("SPEAK_KOKORO_MODEL", "SPEAK_VOICE", "SPEAK_SPEED", "SPEAK
                       "SPEAK_INTERRUPT_PHRASE",
                       "SPEAK_PERSONAS_FILE", "SPEAK_MISSED_CALLS_FILE", "SPEAK_VOICEPRINT_FILE", "SPEAK_PULSE_TARGET",
                       "SPEAK_REPLY_CLIPS_DIR", "SPEAK_REPLY_CLIPS_MAX_MB", "SPEAK_MOOD_BASELINE_FILE",
-                      "SPEAK_MOOD_TURNS_FILE", "TZ")
+                      "SPEAK_MOOD_TURNS_FILE", "SPEAK_END_OF_TURN_MODEL", "SPEAK_END_OF_TURN_BEAT",
+                      "SPEAK_END_OF_TURN_THRESHOLD", "TZ")
+END_OF_TURN_MIN_BEAT = 0.1   # seconds: the turn model needs some silence to judge (design 4.1)
 BIND_HOST = "0.0.0.0"   # open to the LAN by design (owner decision 4); no auth, no TLS
 WHISPER_HTTP_PORT = 9000   # the retired whisper-service's port, so its clients need no change
 TRANSCRIBE_TOOL = "transcribe"   # how status names an HTTP transcription holding the audio lock
@@ -243,7 +245,23 @@ def load_settings() -> dict:
         clips_max_mb = int(env["SPEAK_REPLY_CLIPS_MAX_MB"])
     except ValueError:
         raise RuntimeError(f"SPEAK_REPLY_CLIPS_MAX_MB={env['SPEAK_REPLY_CLIPS_MAX_MB']!r} is not a whole number") from None
-    return {**env, "SPEAK_SPEED": speed, "SPEAK_REPLY_CLIPS_MAX_MB": clips_max_mb, "tz": tz, "quiet_window": parse_quiet_hours(env["SPEAK_QUIET_HOURS"]),
+    try:
+        parse_turn_model(env["SPEAK_END_OF_TURN_MODEL"])
+    except ValueError as e:
+        raise RuntimeError(f"SPEAK_END_OF_TURN_MODEL: {e}") from None
+    try:
+        beat = float(env["SPEAK_END_OF_TURN_BEAT"])
+        threshold = float(env["SPEAK_END_OF_TURN_THRESHOLD"])
+    except ValueError:
+        raise RuntimeError(f"SPEAK_END_OF_TURN_BEAT={env['SPEAK_END_OF_TURN_BEAT']!r} and SPEAK_END_OF_TURN_THRESHOLD="
+                           f"{env['SPEAK_END_OF_TURN_THRESHOLD']!r} must be numbers") from None
+    # The model scores inside the silence the 2 s rule waits out (design 4.1): a beat at or past it never scores.
+    if not END_OF_TURN_MIN_BEAT <= beat < proto.LISTEN_SILENCE_SECONDS:
+        raise RuntimeError(f"SPEAK_END_OF_TURN_BEAT={beat} must be at least {END_OF_TURN_MIN_BEAT} s and under "
+                           f"the {proto.LISTEN_SILENCE_SECONDS} s silence rule")
+    if not 0.0 < threshold <= 1.0:
+        raise RuntimeError(f"SPEAK_END_OF_TURN_THRESHOLD={threshold} must be above 0 and at most 1")
+    return {**env, "SPEAK_SPEED": speed, "SPEAK_END_OF_TURN_BEAT": beat, "SPEAK_END_OF_TURN_THRESHOLD": threshold, "SPEAK_REPLY_CLIPS_MAX_MB": clips_max_mb, "tz": tz, "quiet_window": parse_quiet_hours(env["SPEAK_QUIET_HOURS"]),
             "phrases": parse_phrases(env["SPEAK_HOLD_PHRASE"], env["SPEAK_RESUME_PHRASES"],
                                      env["SPEAK_INTERRUPT_PHRASE"]),
             "pulse_target": tg.parse_pulse_target(env["SPEAK_PULSE_TARGET"])}
@@ -737,6 +755,10 @@ class SpeakService:
         # starts from the session that placed it (its greeting introduced it) and a session's
         # turn on an earlier call is never compared with one on the current call.
         self._turn: tuple[str, Speaker] | None = None
+        # The model end of turn (DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.1, 4.3):
+        # every turn's capture asks the turn model once its silence reaches the beat.
+        self.end_of_turn = tg.EndOfTurn(engines.turn_end, settings["SPEAK_END_OF_TURN_BEAT"],
+                                        settings["SPEAK_END_OF_TURN_THRESHOLD"])
 
     def key(self, generation: int) -> str:
         return f"{self.boot}:{generation}"
@@ -800,6 +822,43 @@ class SpeakService:
         change lands on the next sentence synthesized (owner decision 7)."""
         persona = self.personas.persona_of(project)
         return Voice(self.engines.voice_pack(persona.voice), persona.speed)
+
+    # -- the model end of turn (docs/DESIGN_TURN_TAKING.md 4.3)
+
+    def _continued(self, sess: Session, tool: str) -> bool:
+        """Before a voiced op plays anything: did the owner's turn, which the turn model ended,
+        continue (his speech started again within the silence rule's window)? Only the session
+        whose listen it was can continue it; for any other session the continuation is dropped
+        unread, as today's ear would have closed. True: nothing is played, and the op hears the
+        rest of his turn with resume=True."""
+        key = self.key(self.link.info()["generation"])
+        own = (self._turn is not None and self._turn[0] == key
+               and self._turn[1].session_id == sess.speaker.session_id)
+        return self.guard_call(sess, tool, lambda: self.link.resolve_continuation(tool, own=own))
+
+    def _continued_reply(self, sess: Session, tool: str, text: str, max_seconds: float, silence_seconds: float,
+                         start_timeout_seconds: float, reply: dict) -> dict:
+        """His turn continued before `text` was played (design 4.3): nothing of it is spoken, the
+        reply carries it whole as unspoken (an "interrupted" interruption, during
+        DURING_BEFORE_PLAYING) and his continued words, heard with these listen parameters."""
+        pieces = split_sentences(self._spoken_text(text))
+        box = {"spoken": Spoken(0.0, 0.0, self._interrupted(pieces, 0, proto.DURING_BEFORE_PLAYING))}
+        heard = self._keep_unspoken(box, lambda: self.guard_call(
+            sess, tool, lambda: self._listen_after_interrupt(max_seconds, silence_seconds, start_timeout_seconds,
+                                                             resume=True)))
+        return self._interrupt_reply(box["spoken"], heard, reply)
+
+    def _continued_clip(self, sess: Session, tool: str, clip_seconds: float, max_seconds: float,
+                        silence_seconds: float, start_timeout_seconds: float, reply: dict) -> dict:
+        """His turn continued before a clip was played (design 4.3): the clip is not played and
+        the reply carries his continued words, as an interrupt at 0 s marked "continued"."""
+        heard = self.guard_call(sess, tool, lambda: self._listen_after_interrupt(
+            max_seconds, silence_seconds, start_timeout_seconds, resume=True))
+        out = {**reply, "clip_seconds": round(clip_seconds, 2), "played_seconds": 0.0, "interrupted": True,
+               proto.REPLY_CONTINUED: True}
+        if heard is not None:
+            out["text"] = heard
+        return out
 
     # -- session switch (owner decisions 2026-10-20)
 
@@ -917,12 +976,12 @@ class SpeakService:
                 "unspoken": "" if cut is None else " ".join(pieces[cut:])}
 
     def _listen_after_interrupt(self, max_seconds: float, silence_seconds: float,
-                                start_timeout_seconds: float) -> str | None:
-        """The owner said "let me interrupt": he has the turn (section 15). His words, labelled
-        as any reply; None when he said nothing within the start timeout (the reply still
-        carries the interruption, so the unsaid text is not lost)."""
+                                start_timeout_seconds: float, resume: bool = False) -> str | None:
+        """The owner said "let me interrupt", or his turn continued (resume, design 4.3): he has
+        the turn (section 15). His words, labelled as any reply; None when he said nothing within
+        the start timeout (the reply still carries the interruption, so the unsaid text is not lost)."""
         try:
-            return self._listen(max_seconds, silence_seconds, start_timeout_seconds)
+            return self._listen(max_seconds, silence_seconds, start_timeout_seconds, resume=resume)
         except NoSpeech:
             log.info("interrupted, then no speech within %.0fs", start_timeout_seconds)
             return None
@@ -989,12 +1048,15 @@ class SpeakService:
         return {**reply, proto.REPLY_HELD_SECONDS: round(spoken.held_seconds, 1),
                 proto.REPLY_INTERRUPTION: spoken.interruption}
 
-    def _capture(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float
-                 ) -> tuple[np.ndarray, list[spk.Segment], str]:
+    def _capture(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float, *,
+                 turn: tg.EndOfTurn | None, resume: bool = False) -> tuple[np.ndarray, list[spk.Segment], str]:
         """The ear-open beep, the capture and Whisper: (audio, Whisper's segments, the words).
-        Nobody spoke: the low cue and NoSpeech. Speech with no words raises."""
+        Nobody spoke: the low cue and NoSpeech. Speech with no words raises. `turn`: the model
+        end of turn, None for a capture that is not a turn (the enrolment); `resume`: the rest of
+        a continued turn, with no beep (design 4.3)."""
         audio = self.link.record(max_seconds, silence_seconds, start_timeout_seconds,
-                                 cue_pcm(880.0, 0.5, 0.5, 0.2), TTS_RATE)
+                                 None if resume else cue_pcm(880.0, 0.5, 0.5, 0.2), TTS_RATE,
+                                 turn=turn, resume=resume)
         if audio is tg.TIMEOUT:
             self._cue(330.0)
             raise NoSpeech(f"no speech detected within {start_timeout_seconds:.0f}s")
@@ -1006,7 +1068,8 @@ class SpeakService:
             raise RuntimeError(f"speech was detected ({len(audio) / STT_RATE:.1f}s) but Whisper returned no text")
         return audio, segments, text
 
-    def _listen(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> str:
+    def _listen(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float,
+                resume: bool = False) -> str:
         """The ear-open beep, the capture, Whisper, the rising two-note chime, then the speaker
         label (docs/DESIGN_REMOTE_DAEMON.md section 12): the returned transcript starts with
         "[speaker: ...]" (speak_speakers.label_transcript).
@@ -1019,8 +1082,10 @@ class SpeakService:
         The chime is queued, not waited for (design 14.8), so the speaker check runs while it plays. A call that ends right after the
         capture still has its words transcribed and labelled: the chime's failure on that
         dropped call is skipped (_after_capture) and guard_call then raises "call ended" with
-        the transcript."""
-        audio, segments, text = self._capture(max_seconds, silence_seconds, start_timeout_seconds)
+        the transcript. Every listen is a turn: the model end of turn applies (design 4.1);
+        `resume` hears the rest of a continued one (4.3)."""
+        audio, segments, text = self._capture(max_seconds, silence_seconds, start_timeout_seconds,
+                                              turn=self.end_of_turn, resume=resume)
         try:
             # Queued, not waited for (design 14.8): the speaker check runs while it plays.
             self._after_capture(lambda: self.link.queue_cue(chime_pcm(), TTS_RATE))   # captured
@@ -1130,6 +1195,10 @@ class SpeakService:
     def speak(self, sess: Session, text: str, client_left: Callable[[], bool]) -> dict:
         self.require_call(sess, "speak")
         self._spoken_text(text)
+        if self._continued(sess, "speak"):   # his turn went on: nothing is said, he has the turn (design 4.3)
+            self._take_turn(sess, "speak")
+            return self._continued_reply(sess, "speak", text, proto.LISTEN_MAX_SECONDS, proto.LISTEN_SILENCE_SECONDS,
+                                         proto.LISTEN_START_TIMEOUT_SECONDS, {"seconds": 0.0})
         self._take_turn(sess, "speak")
         # Owner decision 2026-10-20: a speak gives up the floor when it ends, however it ends,
         # except when the call ended under it: then the floor stays with this session for the
@@ -1197,14 +1266,19 @@ class SpeakService:
 
     def listen(self, sess: Session, max_seconds: float, silence_seconds: float, start_timeout_seconds: float) -> dict:
         self.require_call(sess, "listen")
+        resume = self._continued(sess, "listen")   # the rest of his turn, with no beep (design 4.3)
         self._take_turn(sess, "listen")
-        return {"text": self.guard_call(sess, "listen",
-                                        lambda: self._listen(max_seconds, silence_seconds, start_timeout_seconds))}
+        return {"text": self.guard_call(sess, "listen", lambda: self._listen(
+            max_seconds, silence_seconds, start_timeout_seconds, resume=resume))}
 
     def converse(self, sess: Session, text: str, max_seconds: float, silence_seconds: float,
                  start_timeout_seconds: float, client_left: Callable[[], bool]) -> dict:
         self.require_call(sess, "converse")
         self._spoken_text(text)
+        if self._continued(sess, "converse"):   # design 4.3
+            self._take_turn(sess, "converse")
+            return self._continued_reply(sess, "converse", text, max_seconds, silence_seconds,
+                                         start_timeout_seconds, {})
         self._take_turn(sess, "converse")
 
         box: dict[str, Spoken] = {}
@@ -1236,8 +1310,12 @@ class SpeakService:
         and it has no sentences to resume at. Reply {"text", "clip_seconds", "played_seconds",
         "interrupted"}. No speech after a clip that played through raises NoSpeech, as converse."""
         self.require_call(sess, "play_clip")
-        self._take_turn(sess, "play_clip")
         clip_seconds = len(clip) / rate
+        if self._continued(sess, "play_clip"):   # design 4.3: the clip is not played
+            self._take_turn(sess, "play_clip")
+            return self._continued_clip(sess, "play_clip", clip_seconds, max_seconds, silence_seconds,
+                                        start_timeout_seconds, {})
+        self._take_turn(sess, "play_clip")
         box: dict[str, tg.PlayOutcome] = {}
 
         def round_trip() -> str | None:
@@ -1275,8 +1353,16 @@ class SpeakService:
         self.require_call(sess, "play_set")
         if intro is not None:
             intro = self._spoken_text(intro)
-        self._take_turn(sess, "play_set")
         clip_seconds = len(clip) / rate
+        if self._continued(sess, "play_set"):   # design 4.3: nothing of this item is played
+            self._take_turn(sess, "play_set")
+            if intro is not None:
+                return self._continued_reply(sess, "play_set", intro, max_seconds, silence_seconds,
+                                             start_timeout_seconds, {"clip_seconds": round(clip_seconds, 2),
+                                                                     "played_seconds": 0.0, "interrupted": False})
+            return self._continued_clip(sess, "play_set", clip_seconds, max_seconds, silence_seconds,
+                                        start_timeout_seconds, {proto.REPLY_HELD_SECONDS: 0.0})
+        self._take_turn(sess, "play_set")
         gap = np.zeros(int(round(proto.SET_GAP_SECONDS * rate)), dtype=np.float32)
         box: dict = {}
 
@@ -1327,6 +1413,10 @@ class SpeakService:
         heard as a listen with listen's defaults and returned with the interruption."""
         self.require_call(sess, "enrol_voice")
         self._spoken_text(text)
+        if self._continued(sess, "enrol_voice"):   # design 4.3: nothing enrolled, his words returned
+            self._take_turn(sess, "enrol_voice")
+            return self._continued_reply(sess, "enrol_voice", text, proto.LISTEN_MAX_SECONDS,
+                                         proto.LISTEN_SILENCE_SECONDS, proto.LISTEN_START_TIMEOUT_SECONDS, {})
         self._take_turn(sess, "enrol_voice")
         box: dict[str, Spoken] = {}
 
@@ -1337,8 +1427,9 @@ class SpeakService:
                                                     proto.LISTEN_START_TIMEOUT_SECONDS)
             if spoken.interruption is not None:
                 return None
+            # Not a turn: the enrolment's long silence rule is its own (no model end, design 4.1).
             captured = self._capture(proto.ENROL_MAX_SECONDS, proto.ENROL_SILENCE_SECONDS,
-                                     proto.ENROL_START_TIMEOUT_SECONDS)
+                                     proto.ENROL_START_TIMEOUT_SECONDS, turn=None)
             self._after_capture(lambda: self.link.play(chime_pcm(), TTS_RATE))
             return captured
 
@@ -2052,7 +2143,7 @@ def main() -> None:
                  {k: round(v, 2) for k, v in mood_baseline.thresholds.items()})
         mood_turns = mood.TurnLog.open(settings["SPEAK_MOOD_TURNS_FILE"], settings["tz"])   # not appendable: the daemon stops
         engines = Engines(settings["SPEAK_KOKORO_MODEL"], settings["SPEAK_WHISPER_MODEL"], settings["SPEAK_LANGUAGE"])
-        engines.load(settings["SPEAK_VOICE"], settings["SPEAK_SPEED"])
+        engines.load(settings["SPEAK_VOICE"], settings["SPEAK_SPEED"], settings["SPEAK_END_OF_TURN_MODEL"])
         pulse = tg.PulseSender(*settings["pulse_target"])   # resolved once; a bad name stops the daemon here
         log.info("voice pulse: case-light datagrams to %s:%d", *pulse.address)
         link = build_link(telegram_env, pulse)

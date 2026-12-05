@@ -79,6 +79,9 @@ class HoldingLink:
     def info(self) -> dict:
         return {"state": self._state, "generation": 1, "end_reason": None}
 
+    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+        return False
+
     def state(self) -> str:
         return self._state
 
@@ -342,6 +345,9 @@ class TurnLink:
     def info(self) -> dict:
         return {"state": self._state, "generation": self.generation, "end_reason": None}
 
+    def resolve_continuation(self, op, *, own):   # no model end on a fake link (design 4.3)
+        return False
+
     def state(self) -> str:
         return self._state
 
@@ -368,7 +374,7 @@ class TurnLink:
         self.log.append("speech")
         return tg.PlayOutcome(None, n, None, n / rate)
 
-    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate):
+    def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         self.log.append("record")
         return tg.TIMEOUT if self.silent else np.zeros(3 * 16000, dtype=np.float32)
 
@@ -576,7 +582,7 @@ class TestPersonasOverTheWire(unittest.TestCase):
         release = threading.Event()
         entered = threading.Event()
 
-        def slow_record(*args):
+        def slow_record(*args, **kwargs):
             entered.set()
             release.wait(10)
             return np.zeros(16000, dtype=np.float32)

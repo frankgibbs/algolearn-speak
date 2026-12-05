@@ -365,9 +365,12 @@ def _interrupted_result(reply: dict) -> str:
     15): the cut, what was not said, then his next words (or that he said nothing)."""
     i = reply[proto.REPLY_INTERRUPTION]
     held = reply[proto.REPLY_HELD_SECONDS]
-    during = f" during a {held:.0f}s hold" if i["during"] == proto.DURING_HELD else ""
     heard = reply["text"] if "text" in reply else (
         "[he said nothing after interrupting; the call is up: listen() to hear him]")
+    if i["during"] == proto.DURING_BEFORE_PLAYING:   # docs/DESIGN_TURN_TAKING.md 4.3
+        return (f"[his turn continued before this was played; nothing was spoken; he has the turn]\n"
+                f"{_cut_lines(i)}{heard}{AUDIO_NOTE}")
+    during = f" during a {held:.0f}s hold" if i["during"] == proto.DURING_HELD else ""
     return f"[interrupted by the owner{during}; he has the turn]\n{_cut_lines(i)}{heard}{AUDIO_NOTE}"
 
 
@@ -484,6 +487,9 @@ def _play_clip_result(reply: dict) -> str:
     if reply["interrupted"]:
         heard = reply["text"] if "text" in reply else (
             "[he said nothing after interrupting; the call is up: listen() to hear him]")
+        if reply.get(proto.REPLY_CONTINUED):   # docs/DESIGN_TURN_TAKING.md 4.3
+            return (f"{_lead(reply)}[his turn continued before the {clip:.1f}s clip was played; it was not played; "
+                    f"he has the turn]\n{heard}{AUDIO_NOTE}")
         return (f"{_lead(reply)}[interrupted by the owner after {played:.1f}s of the {clip:.1f}s clip; "
                 f"he has the turn]\n{heard}{AUDIO_NOTE}")
     return f"{_lead(reply)}[played the {clip:.1f}s clip]\n{reply['text']}{AUDIO_NOTE}"
@@ -626,6 +632,9 @@ def _play_clips_sync(clips: list, max_seconds: float, silence_seconds: float, st
         if reply["interrupted"]:
             heard = reply["text"] if "text" in reply else (
                 "[he said nothing after interrupting; the call is up: listen() to hear him]")
+            if reply.get(proto.REPLY_CONTINUED):   # docs/DESIGN_TURN_TAKING.md 4.3
+                return (f"{lead}{_held_line(held)}[his turn continued before clip {k} of {n} was played; "
+                        f"{_not_played(k, n)}; he has the turn]\n{heard}{AUDIO_NOTE}")
             return (f"{lead}{_held_line(held)}[interrupted by the owner after {reply['played_seconds']:.1f}s of clip {k} of {n} "
                     f"({reply['clip_seconds']:.1f}s); {_not_played(k + 1, n)}; he has the turn]\n{heard}{AUDIO_NOTE}")
     return f"{lead}{_held_line(held)}[played all {n} clips, {total:.1f}s of clips]\n{reply['text']}{AUDIO_NOTE}"
@@ -879,6 +888,17 @@ _HOLD_NOTE = """
     (people in the room, the TV) never stops the speech. There is no voice check on the
     phrases, so another voice saying one alone would act too. Never say a command phrase
     as a sentence by itself.
+
+    End of turn (DECISION Frank, 2026-12-05): his turn can end before 2 s of silence when a
+    turn model judges him finished. If he then goes on talking within 2 s of his last word,
+    this op plays nothing and the result is:
+      [his turn continued before this was played; nothing was spoken; he has the turn]
+      cut off in sentence 1 of 5: "<the first sentence>"
+      not spoken (from the cut sentence): "<all of the text>"
+      <his further words, labelled as any reply>
+    (a clip: "[his turn continued before the <n>s clip was played; ...]"). His turn is the
+    earlier words plus these: answer the whole of it with converse(), and rewrite the
+    unspoken text in that light rather than resending it as is.
 """
 
 
