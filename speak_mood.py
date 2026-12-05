@@ -46,6 +46,12 @@ MODEL_OUTPUTS = ("arousal", "dominance", "valence")   # the model's output order
 DIMENSIONS = ("arousal", "valence", "dominance")      # the order shown and stored here
 MIN_SPEECH_SECONDS = 1.0           # less speech than this: [mood: too short]
 WINDOW_SECONDS = 10.0              # longer speech is scored as equal windows of at most this, averaged
+# Windows per forward pass (DECISION (Frank, 2026-12-05), docs/gpu-memory-diagnosis-20261205.md):
+# a reply is scored in blocks of at most 30 s of audio, one block after another, so the GPU
+# memory of the pass is bounded by one block and not by the reply's length. 30 s because the
+# daemon's startup timing (speak_engines.MOOD_TIMING_SECONDS, up to 30 s) already reserves that.
+BLOCK_SECONDS = 30.0
+BLOCK_WINDOWS = int(BLOCK_SECONDS // WINDOW_SECONDS)
 TOO_SHORT = "too short"
 MOOD_FAILED_EVENT = "mood_failed"  # call_debug: scoring one reply's mood failed; the line was dropped
 MOOD_TURN_FAILED_EVENT = "mood_turn_failed"  # call_debug: logging one scored reply to the turn log failed
@@ -152,7 +158,8 @@ def speech_span(audio: np.ndarray, segments: Sequence, skip_seconds: float) -> t
 
 def windows(audio: np.ndarray) -> np.ndarray:
     """`audio` as a (k, n) batch of k equal windows of at most WINDOW_SECONDS (the few samples
-    left over by the split are dropped), so a long reply is one batched pass with bounded attention."""
+    left over by the split are dropped), so attention is bounded by one window. MoodModel.score runs
+    them BLOCK_WINDOWS at a time, so GPU memory is bounded by one block."""
     k = max(1, math.ceil(len(audio) / (WINDOW_SECONDS * RATE)))
     n = len(audio) // k
     return audio[:k * n].reshape(k, n)
@@ -440,11 +447,10 @@ class MoodModel:
 
     def score(self, audio: np.ndarray) -> dict[str, float]:
         """The raw outputs for `audio` (speech of at least MIN_SPEECH_SECONDS): longer audio is
-        split by windows() and the window outputs averaged."""
+        split by windows(), scored BLOCK_WINDOWS windows per pass, and the window outputs averaged."""
         if audio.ndim != 1 or len(audio) < int(MIN_SPEECH_SECONDS * RATE):
             raise ValueError(f"mood needs mono audio of at least {MIN_SPEECH_SECONDS}s, got shape {audio.shape}")
         batch = windows(audio.astype(np.float32))
-        inputs = self._extractor(list(batch), sampling_rate=RATE, return_tensors="pt")
         # cuDNN TF32 off for this forward pass only: the GPU then computes in true fp32, as the
         # CPU calibration did (the baseline spreads are ~0.05, so a TF32 offset would shift z).
         # cudnn.flags() resets every flag it is not given, so the others are passed as they stand.
@@ -452,7 +458,15 @@ class MoodModel:
         with self._lock, self._torch.inference_mode(), cudnn.flags(
                 enabled=cudnn.enabled, benchmark=cudnn.benchmark, benchmark_limit=cudnn.benchmark_limit,
                 deterministic=cudnn.deterministic, allow_tf32=False):
-            out = self._model(inputs["input_values"].to(self.device)).mean(dim=0)
+            # One block of at most BLOCK_WINDOWS windows per pass, the blocks in turn (not one
+            # batch of every window: that pass grew with the reply and OOMed Whisper, 2026-12-05).
+            # The extractor normalizes each window on its own and the windows are equal, so the
+            # per-window outputs are the batched pass's, and their mean is the same mean.
+            per_window = []
+            for i in range(0, len(batch), BLOCK_WINDOWS):
+                inputs = self._extractor(list(batch[i:i + BLOCK_WINDOWS]), sampling_rate=RATE, return_tensors="pt")
+                per_window.append(self._model(inputs["input_values"].to(self.device)))
+            out = self._torch.cat(per_window).mean(dim=0)
         values = out.detach().cpu().numpy().astype(np.float64)
         if values.shape != (len(MODEL_OUTPUTS),) or not np.all(np.isfinite(values)):
             raise RuntimeError(f"{MOOD_MODEL} returned {values!r}")

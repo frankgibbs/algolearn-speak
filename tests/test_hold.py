@@ -488,6 +488,9 @@ class FakeEngines:
     def mood_scores(self, audio: np.ndarray) -> dict[str, float]:
         return {"arousal": MOOD_MEDIAN["arousal"], "dominance": MOOD_MEDIAN["dominance"], "valence": MOOD_MEDIAN["valence"]}
 
+    def release_reply_memory(self, what: str) -> None:
+        self.released = getattr(self, "released", 0) + 1
+
 
 class ScriptedLink:
     """play_watched plays segments until the script says to cut; watch_for answers from the script."""

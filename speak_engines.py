@@ -216,10 +216,12 @@ class Engines:
             self.mood_scores(audio)
             timings.append((time.perf_counter() - t1) * 1000)
         log.info("mood model %s@%s: %d timed passes of %s s, p50 %.0f ms, p95 %.0f ms, max %.0f ms; "
-                 "GPU memory allocated %.0f MiB, reserved %.0f MiB",
+                 "GPU memory allocated %.0f MiB, reserved %.0f MiB, peak reserved %.0f MiB",
                  speak_mood.MOOD_MODEL, speak_mood.MOOD_REVISION[:8], len(timings), MOOD_TIMING_SECONDS,
                  np.percentile(timings, 50), np.percentile(timings, 95), max(timings),
-                 torch.cuda.memory_allocated(0) / 2**20, torch.cuda.memory_reserved(0) / 2**20)
+                 torch.cuda.memory_allocated(0) / 2**20, torch.cuda.memory_reserved(0) / 2**20,
+                 torch.cuda.max_memory_reserved(0) / 2**20)
+        self.release_reply_memory("startup")
         log.info("engines ready in %.1fs (kokoro=%s, %d English voices, default %s, whisper=%s %s, speaker=%s, mood=%s, on %s)",
                  time.time() - t0, self.kokoro_model, len(self.packs), default_voice, self.whisper_model,
                  WHISPER_COMPUTE_TYPE, SPEAKER_MODEL, speak_mood.MOOD_MODEL, torch.cuda.get_device_name(0))
@@ -336,6 +338,22 @@ class Engines:
         if self._speaker is None:
             raise RuntimeError("the speaker model is not loaded")
         return self._speaker.embed(audio)
+
+    def release_reply_memory(self, what: str) -> None:
+        """After each reply's processing (DECISION (Frank, 2026-12-05), docs/gpu-memory-diagnosis-20261205.md):
+        log PyTorch's peak reserved GPU memory since the last release (the reply's speaker and
+        mood passes, and any synthesis since the previous reply), then hand its unused cached
+        blocks back to the driver (torch.cuda.empty_cache), so Whisper (CTranslate2, its own
+        allocator) can use them, and start a new peak. Logged so a call shows the per-reply peak."""
+        import torch
+        peak = torch.cuda.max_memory_reserved(0) / 2**20
+        t0 = time.perf_counter()
+        torch.cuda.empty_cache()
+        ms = (time.perf_counter() - t0) * 1000
+        torch.cuda.reset_peak_memory_stats(0)
+        log.info("gpu memory after %s: peak reserved since the last release %.0f MiB; empty_cache in %.1f ms, then allocated %.0f MiB, "
+                 "reserved %.0f MiB", what, peak, ms, torch.cuda.memory_allocated(0) / 2**20,
+                 torch.cuda.memory_reserved(0) / 2**20)
 
     def mood_scores(self, audio: np.ndarray) -> dict[str, float]:
         """16 kHz mono float32 speech -> the mood model's raw arousal, dominance and valence (speak_mood.MoodModel)."""

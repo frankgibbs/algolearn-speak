@@ -1021,35 +1021,40 @@ class SpeakService:
         dropped call is skipped (_after_capture) and guard_call then raises "call ended" with
         the transcript."""
         audio, segments, text = self._capture(max_seconds, silence_seconds, start_timeout_seconds)
-        # Queued, not waited for (design 14.8): the speaker check runs while it plays.
-        self._after_capture(lambda: self.link.queue_cue(chime_pcm(), TTS_RATE))   # captured
-        t0 = time.time()
-        voiceprints, why = self.voiceprints.current()
-        call = self.key(self.link.info()["generation"])
-        authenticated = voiceprints is not None and self._authenticated_call == call
-        labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprints, why, authenticated)
-        # A reply scored as Frank (the label he is shown) authenticates the call (DECISION (Frank,
-        # 2026-12-02), design 12.7). Before authentication, labelled Frank means every chunk at
-        # ACCEPT; a segment under its own ACCEPT does not withhold it (2026-12-02: that gap left a
-        # Frank-labelled reply unauthenticated and the rest of the call unverified). Later replies
-        # are still scored: grey-zone and too-short ones read Frank, a chunk or sentence under
-        # REJECT reads "not Frank" (DECISION (Frank, 2026-12-02, about 14:45 PT)).
-        scored_owner = labelled.label == spk.OWNER and bool(labelled.checks)
-        if scored_owner and not authenticated:
-            self._authenticated_call = call
-            log.info("speaker: call %s authenticated by a Frank reply", call)
-        # Verified (stricter): Frank with every check, segments included, at ACCEPT, on an
-        # authenticated call too. Recorded with the label and the clip; nothing refines a print
-        # (design 12.11).
-        verified = scored_owner and all(c["passed"] for c in labelled.checks)
-        log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
-                 authenticated, list(labelled.checks))
-        text, mood_fields = self._read_mood(call, audio, segments, labelled.text, labelled.label)
-        self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
-                               verified=verified, checks=list(labelled.checks), **mood_fields)
-        self._keep_clip(call, audio, segments, text, labelled, authenticated, verified, mood_fields)
-        self._learn_voice(call, audio, segments)
-        return text
+        try:
+            # Queued, not waited for (design 14.8): the speaker check runs while it plays.
+            self._after_capture(lambda: self.link.queue_cue(chime_pcm(), TTS_RATE))   # captured
+            t0 = time.time()
+            voiceprints, why = self.voiceprints.current()
+            call = self.key(self.link.info()["generation"])
+            authenticated = voiceprints is not None and self._authenticated_call == call
+            labelled = spk.label_transcript(audio, segments, text, self.engines.embed, voiceprints, why, authenticated)
+            # A reply scored as Frank (the label he is shown) authenticates the call (DECISION (Frank,
+            # 2026-12-02), design 12.7). Before authentication, labelled Frank means every chunk at
+            # ACCEPT; a segment under its own ACCEPT does not withhold it (2026-12-02: that gap left a
+            # Frank-labelled reply unauthenticated and the rest of the call unverified). Later replies
+            # are still scored: grey-zone and too-short ones read Frank, a chunk or sentence under
+            # REJECT reads "not Frank" (DECISION (Frank, 2026-12-02, about 14:45 PT)).
+            scored_owner = labelled.label == spk.OWNER and bool(labelled.checks)
+            if scored_owner and not authenticated:
+                self._authenticated_call = call
+                log.info("speaker: call %s authenticated by a Frank reply", call)
+            # Verified (stricter): Frank with every check, segments included, at ACCEPT, on an
+            # authenticated call too. Recorded with the label and the clip; nothing refines a print
+            # (design 12.11).
+            verified = scored_owner and all(c["passed"] for c in labelled.checks)
+            log.info("listen: speaker %s in %.2fs (authenticated call %s, checks %s)", labelled.label, time.time() - t0,
+                     authenticated, list(labelled.checks))
+            text, mood_fields = self._read_mood(call, audio, segments, labelled.text, labelled.label)
+            self.link.record_event(spk.LABEL_EVENT, label=labelled.label, authenticated=authenticated,
+                                   verified=verified, checks=list(labelled.checks), **mood_fields)
+            self._keep_clip(call, audio, segments, text, labelled, authenticated, verified, mood_fields)
+            self._learn_voice(call, audio, segments)
+            return text
+        finally:
+            # After each reply's processing: hand PyTorch's cached GPU memory back (DECISION
+            # (Frank, 2026-12-05)), on a failed label or mood too.
+            self.engines.release_reply_memory("reply")
 
     def _read_mood(self, call: str, audio: np.ndarray, segments: list[spk.Segment], text: str,
                    speaker: str) -> tuple[str, dict]:

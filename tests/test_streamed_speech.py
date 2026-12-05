@@ -67,6 +67,9 @@ class FakeEngines:
     def mood_scores(self, audio: np.ndarray) -> dict[str, float]:
         return dict(MOOD_MEDIAN)
 
+    def release_reply_memory(self, what: str) -> None:
+        self.released = getattr(self, "released", 0) + 1
+
 
 class FakeLink:
     def __init__(self, log: list) -> None:

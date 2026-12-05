@@ -385,6 +385,127 @@ class TestDaemonMood(FloorServiceCase):
         self.assertIn("SPEAK_MOOD_BASELINE_FILE", d.REQUIRED_SPEAK_ENV)
         self.assertIn("SPEAK_MOOD_TURNS_FILE", d.REQUIRED_SPEAK_ENV)
 
+    def test_each_reply_releases_the_gpu_cache(self):
+        self.svc.listen(self.req(), 120, 2.0, 45)
+        self.svc.listen(self.req(), 120, 2.0, 45)
+        self.assertEqual(self.engines.released, 2)
+
+    def test_a_failed_label_still_releases_the_gpu_cache(self):
+        with mock.patch.object(spk, "label_transcript", side_effect=RuntimeError("CUDA error")):
+            with self.assertRaises(RuntimeError):
+                self.svc.listen(self.req(), 120, 2.0, 45)
+        self.assertEqual(self.engines.released, 1)
+
+
+class TestReleaseReplyMemory(unittest.TestCase):
+    """speak_engines.Engines.release_reply_memory: empty_cache after each reply (DECISION (Frank, 2026-12-05))."""
+
+    def test_it_logs_the_peak_then_empties_the_cache_and_resets_the_peak(self):
+        import torch
+        import speak_engines as eng
+        calls = []
+        with mock.patch.object(torch.cuda, "max_memory_reserved", side_effect=lambda i: calls.append("peak") or 2**30), \
+                mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: calls.append("empty")), \
+                mock.patch.object(torch.cuda, "reset_peak_memory_stats", side_effect=lambda i: calls.append("reset")), \
+                mock.patch.object(torch.cuda, "memory_allocated", return_value=0), \
+                mock.patch.object(torch.cuda, "memory_reserved", return_value=0), \
+                self.assertLogs("speak.engines", "INFO") as logs:
+            eng.Engines.__new__(eng.Engines).release_reply_memory("reply")
+        self.assertEqual(calls, ["peak", "empty", "reset"])
+        self.assertIn("since the last release 1024 MiB", logs.output[0])
+
+
+class _CountingModel:
+    """Stands in for the mood model: records each pass's batch size; the outputs are each window's
+    first normalized sample (and 2x, 3x), which differ from window to window."""
+
+    def __init__(self, torch) -> None:
+        self.torch = torch
+        self.passes: list[int] = []
+
+    def __call__(self, x):
+        self.passes.append(x.shape[0])
+        f = x[:, :1]
+        return self.torch.cat([f, 2 * f, 3 * f], dim=1)
+
+
+def _speech(seconds: float, seed: int) -> np.ndarray:
+    """Synthetic speech-like audio: noise and a few tones under a slow, changing envelope, so the
+    windows differ from one another."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(seconds * mood.RATE)) / mood.RATE
+    env = 0.3 + 0.7 * np.abs(np.sin(2 * np.pi * 0.13 * t)) * (1 + 0.5 * np.sin(2 * np.pi * 0.011 * t))
+    tones = sum(np.sin(2 * np.pi * f * t + p) for f, p in ((140, 0.0), (310, 1.1), (720, 2.3)))
+    return (0.05 * env * (tones / 3 + 0.5 * rng.standard_normal(len(t)))).astype(np.float32)
+
+
+def _bare_model(model) -> mood.MoodModel:
+    import torch
+    from transformers import Wav2Vec2FeatureExtractor
+    m = mood.MoodModel.__new__(mood.MoodModel)
+    m.device, m._torch, m._lock, m._model = "cpu", torch, __import__("threading").Lock(), model
+    m._extractor = Wav2Vec2FeatureExtractor(feature_size=1, sampling_rate=mood.RATE, padding_value=0.0,
+                                            do_normalize=True, return_attention_mask=False)
+    return m
+
+
+class TestBlockedScoring(unittest.TestCase):
+    """MoodModel.score runs the windows BLOCK_WINDOWS (30 s) at a time, the blocks in turn."""
+
+    def test_blocks_are_at_most_thirty_seconds_and_cover_every_window(self):
+        import torch
+        self.assertEqual(mood.BLOCK_WINDOWS, 3)
+        for seconds, passes in ((5, [1]), (30, [3]), (34, [3, 1]), (74, [3, 3, 2]), (100, [3, 3, 3, 1])):
+            model = _CountingModel(torch)
+            out = _bare_model(model).score(_speech(seconds, 1))
+            self.assertEqual(model.passes, passes, seconds)
+            self.assertEqual(set(out), set(mood.MODEL_OUTPUTS))
+
+    def test_the_mean_is_over_windows_not_blocks(self):
+        # 34 s is 4 windows in blocks of 3 and 1: the mean must weight the 4 windows equally.
+        import torch
+        audio = _speech(34, 2)
+        m = _bare_model(_CountingModel(torch))
+        batch = mood.windows(audio)
+        normed = m._extractor(list(batch), sampling_rate=mood.RATE, return_tensors="pt")["input_values"]
+        first = normed[:, 0]
+        expected = float(first.mean())
+        block_means = float(torch.stack([first[:3].mean(), first[3:].mean()]).mean())
+        self.assertGreater(abs(expected - block_means), 1e-3)   # the test can tell the two apart
+        self.assertAlmostEqual(m.score(audio)["arousal"], expected, places=6)
+
+
+def _model_cached() -> bool:
+    from huggingface_hub import try_to_load_from_cache
+    return isinstance(try_to_load_from_cache(mood.MOOD_MODEL, "config.json", revision=mood.MOOD_REVISION), str)
+
+
+@unittest.skipUnless(_model_cached(), f"{mood.MOOD_MODEL}@{mood.MOOD_REVISION[:8]} is not in the local HF cache")
+class TestBlockedMatchesBatched(unittest.TestCase):
+    """The real model on CPU: the blocked scores equal the old one-batch scores within 1e-5 on long
+    replies (DECISION (Frank, 2026-12-05): keep the averaging, change only the memory)."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Offline: huggingface_hub reads HF_HUB_OFFLINE at import, so its constant is patched.
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            cls.model = mood.MoodModel("cpu")
+
+    def batched(self, audio: np.ndarray) -> dict[str, float]:
+        """The pre-2026-12-05 score(): every window in one forward pass, the outputs averaged."""
+        m = self.model
+        inputs = m._extractor(list(mood.windows(audio)), sampling_rate=mood.RATE, return_tensors="pt")
+        with m._torch.inference_mode():
+            out = m._model(inputs["input_values"]).mean(dim=0)
+        return dict(zip(mood.MODEL_OUTPUTS, (float(x) for x in out.numpy().astype(np.float64))))
+
+    def test_long_replies_score_the_same(self):
+        for seconds in (34, 74, 100):
+            audio = _speech(seconds, seconds)
+            new, old = self.model.score(audio), self.batched(audio)
+            for k in mood.MODEL_OUTPUTS:
+                self.assertAlmostEqual(new[k], old[k], delta=1e-5, msg=f"{seconds}s {k}: {new[k]} vs {old[k]}")
+
 
 if __name__ == "__main__":
     unittest.main()
