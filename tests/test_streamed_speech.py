@@ -96,12 +96,13 @@ class FakeLink:
         if self.fail_play:
             raise RuntimeError("playback failed on a connected call")
 
-    def queue_cue(self, audio, rate) -> None:   # the captured chime: queued, not waited for (design 14.8)
+    def queue_chime(self, audio, rate) -> bool:   # the captured chime: queued, not waited for (design 14.8)
         self.log.append(("queue_cue", len(audio)))
         if self._state != tg.CONNECTED:
             raise tg.CallEnded("the Telegram call ended before the cue was queued")
         if self.fail_play:
             raise RuntimeError("queueing failed on a connected call")
+        return False   # no turn continues on this fake link
 
     def play_watched(self, segments, rate, classify, accept, pulse_colour) -> tg.PlayOutcome:
         self.log.append(("stream_begin",))
@@ -116,7 +117,7 @@ class FakeLink:
         self.log.append(("stream_done",))
         return tg.PlayOutcome(None, samples, None, samples / rate)
 
-    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own):   # no turn end opens a net on a fake link (design 4.3)
         return False
 
     def last_capture_vad(self):   # the audio record() returns: 3 s, every block quiet

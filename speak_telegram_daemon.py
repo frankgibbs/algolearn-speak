@@ -262,8 +262,11 @@ def load_settings() -> dict:
         raise RuntimeError(f"SPEAK_END_OF_TURN_BEAT={env['SPEAK_END_OF_TURN_BEAT']!r} and SPEAK_END_OF_TURN_THRESHOLD="
                            f"{env['SPEAK_END_OF_TURN_THRESHOLD']!r} must be numbers") from None
     # The model scores inside the silence the 2 s rule waits out (design 4.1): a beat at or past it never scores.
-    if not END_OF_TURN_MIN_BEAT <= beat < proto.LISTEN_SILENCE_SECONDS:
-        raise RuntimeError(f"SPEAK_END_OF_TURN_BEAT={beat} must be at least {END_OF_TURN_MIN_BEAT} s and under "
+    # At or over the pre-roll (0.5 s): the frames a continued turn carries from before the end are
+    # then all silence, so path A's joined audio never holds a word twice (design 4.3).
+    if not max(END_OF_TURN_MIN_BEAT, tg.PRE_ROLL_SECONDS) <= beat < proto.LISTEN_SILENCE_SECONDS:
+        raise RuntimeError(f"SPEAK_END_OF_TURN_BEAT={beat} must be at least "
+                           f"{max(END_OF_TURN_MIN_BEAT, tg.PRE_ROLL_SECONDS)} s (the pre-roll) and under "
                            f"the {proto.LISTEN_SILENCE_SECONDS} s silence rule")
     if not 0.0 < threshold <= 1.0:
         raise RuntimeError(f"SPEAK_END_OF_TURN_THRESHOLD={threshold} must be above 0 and at most 1")
@@ -762,9 +765,10 @@ class SpeakService:
         # turn on an earlier call is never compared with one on the current call.
         self._turn: tuple[str, Speaker] | None = None
         # The model end of turn (DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.1, 4.3):
-        # every turn's capture asks the turn model once its silence reaches the beat.
+        # every turn's capture asks the turn model once its silence reaches the beat; a turn end by
+        # either rule opens the net, whose ear-open beep is the one every ear opening plays (4.4).
         self.end_of_turn = tg.EndOfTurn(engines.turn_end, settings["SPEAK_END_OF_TURN_BEAT"],
-                                        settings["SPEAK_END_OF_TURN_THRESHOLD"])
+                                        settings["SPEAK_END_OF_TURN_THRESHOLD"], ear_open_pcm(), TTS_RATE)
 
     def key(self, generation: int) -> str:
         return f"{self.boot}:{generation}"
@@ -808,17 +812,17 @@ class SpeakService:
             raise self._call_ended(sess, tool, f"call state is {self.link.state()}; {partial}")
         return result
 
-    def _after_capture(self, play: Callable[[], None]) -> None:
-        """A cue played after the owner's words are captured. A call that has just ended (the
-        owner said their piece and hung up) makes it fail; the words must still be returned,
-        so that failure is skipped here and guard_call then raises "call ended" WITH the
-        transcript. Any failure while the call is connected raises."""
+    def _after_capture(self, play: Callable[[], object]):
+        """A cue played after the owner's words are captured; returns what `play` returns. A call
+        that has just ended (the owner said their piece and hung up) makes it fail; the words must
+        still be returned, so that failure is skipped here (None) and guard_call then raises "call
+        ended" WITH the transcript. Any failure while the call is connected raises."""
         try:
-            play()
+            return play()
         except RuntimeError:
             if self.link.state() != tg.CONNECTED:
                 log.info("call ended right after the capture; keeping the words for the drop report")
-                return
+                return None
             raise
 
     # -- personas (docs/DESIGN_PERSONAS.md)
@@ -829,20 +833,18 @@ class SpeakService:
         persona = self.personas.persona_of(project)
         return Voice(self.engines.voice_pack(persona.voice), persona.speed)
 
-    # -- the model end of turn (docs/DESIGN_TURN_TAKING.md 4.3)
+    # -- the net after a turn end (docs/DESIGN_TURN_TAKING.md 4.3)
 
     def _continued(self, sess: Session, tool: str) -> bool:
-        """Before a voiced op plays anything: did the owner's turn, which the turn model ended,
-        continue (his speech started again within the silence rule's window)? Only the session
-        whose listen it was can continue it; for any other session the continuation is dropped
-        unread, as today's ear would have closed. True: the link has queued the ear-open beep
-        (design 4.4), the op plays nothing of its own, and it hears the rest of his turn with
-        resume=True."""
+        """Before a voiced op plays anything: did the owner's last turn, ended by either rule,
+        continue (his speech started again within the window after the end) after its reply was
+        returned? Only the session whose listen it was can continue it; for any other session it
+        is dropped unread. True: the link's watch has already queued the ear-open beep (design
+        4.4), the op plays nothing of its own, and it hears the rest of his turn with resume=True."""
         key = self.key(self.link.info()["generation"])
         own = (self._turn is not None and self._turn[0] == key
                and self._turn[1].session_id == sess.speaker.session_id)
-        return self.guard_call(sess, tool, lambda: self.link.resolve_continuation(tool, own=own, cue=ear_open_pcm(),
-                                                                                cue_rate=TTS_RATE))
+        return self.guard_call(sess, tool, lambda: self.link.resolve_continuation(tool, own=own))
 
     def _continued_reply(self, sess: Session, tool: str, text: str, max_seconds: float, silence_seconds: float,
                          start_timeout_seconds: float, reply: dict) -> dict:
@@ -1061,20 +1063,49 @@ class SpeakService:
         """The ear-open beep, the capture and Whisper: (audio, Whisper's segments, the words).
         Nobody spoke: the low cue and NoSpeech. Speech with no words raises. `turn`: the model
         end of turn, None for a capture that is not a turn (the enrolment); `resume`: the rest of
-        a continued turn, whose beep resolve_continuation queued (design 4.3, 4.4)."""
+        a continued turn, whose beep the link's watch queued (design 4.3, 4.4)."""
         audio = self.link.record(max_seconds, silence_seconds, start_timeout_seconds,
                                  None if resume else ear_open_pcm(), TTS_RATE,
                                  turn=turn, resume=resume)
         if audio is tg.TIMEOUT:
             self._cue(330.0)
             raise NoSpeech(f"no speech detected within {start_timeout_seconds:.0f}s")
+        segments, text = self._transcribe(audio)
+        return audio, segments, text
+
+    def _transcribe(self, audio: np.ndarray) -> tuple[list[spk.Segment], str]:
+        """Whisper's segments and words for a capture; speech with no words raises."""
         t0 = time.time()
         segments = [spk.Segment(start, end, text) for start, end, text in self.engines.transcribe_timed(audio)]
         text = "".join(seg.text for seg in segments).strip()
         log.info("listen: %.1fs of audio transcribed in %.1fs: %r", len(audio) / STT_RATE, time.time() - t0, text)
         if not text:
             raise RuntimeError(f"speech was detected ({len(audio) / STT_RATE:.1f}s) but Whisper returned no text")
-        return audio, segments, text
+        return segments, text
+
+    def _rest_of_turn(self, audio: np.ndarray, vad_probs: np.ndarray, max_seconds: float, silence_seconds: float,
+                      start_timeout_seconds: float) -> tuple[np.ndarray, np.ndarray] | None:
+        """Path A of the net (DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.3): his turn
+        continued before this reply was returned. The rest is captured (resume: the watch queued the
+        ear-open beep) and appended to the first capture, so Whisper, the label, the mood and the
+        clip see one turn: (the whole audio, its per-block VAD probabilities). None when the resumed
+        capture heard no speech start (the reply is the first capture alone)."""
+        try:
+            if not self.link.resolve_continuation(tg.SAME_REPLY, own=True):
+                raise RuntimeError("queue_chime found the turn continued, but resolve_continuation did not")
+            rest = self.link.record(max_seconds, silence_seconds, start_timeout_seconds, None, TTS_RATE,
+                                    turn=self.end_of_turn, resume=True)
+        except tg.CallEnded:
+            # the words so far are kept for the drop report, as any capture's (_after_capture)
+            log.info("call ended during the rest of a continued turn; keeping the first capture's words")
+            return None
+        if rest is tg.TIMEOUT:
+            log.warning("listen: his turn continued, but the resumed capture heard no speech within %.0fs; "
+                        "the reply is the first capture", start_timeout_seconds)
+            return None
+        log.info("listen: his turn continued before the reply returned: %.1fs more, transcribed with the first "
+                 "%.1fs as one turn", len(rest) / STT_RATE, len(audio) / STT_RATE)
+        return np.concatenate([audio, rest]), np.concatenate([vad_probs, self.link.last_capture_vad()])
 
     def _listen(self, max_seconds: float, silence_seconds: float, start_timeout_seconds: float,
                 resume: bool = False) -> str:
@@ -1084,9 +1115,10 @@ class SpeakService:
 
         Owner decisions 2026-10-16: no ear-closed beep and no spoken ack; the rising chime
         is back, played once Whisper has the transcript, so the owner hears "you're done, I
-        heard you" (it is distinct from the ear-open beep). Whisper never overlaps outgoing
-        audio: record() returns only after the ear-open beep has played and the capture is
-        done, nothing is queued before Whisper finishes, and the chime is queued only after.
+        heard you" (it is distinct from the ear-open beep). record() returns only after its
+        ear-open beep has played and the capture is done, and the chime is queued only after
+        Whisper. One sound can overlap Whisper: the net's ear-open beep, queued by the link's
+        watch the moment his speech resumes after the turn end (design 4.3, 4.4).
         The chime is queued, not waited for (design 14.8), so the speaker check runs while it plays. A call that ends right after the
         capture still has its words transcribed and labelled: the chime's failure on that
         dropped call is skipped (_after_capture) and guard_call then raises "call ended" with
@@ -1096,8 +1128,14 @@ class SpeakService:
                                               turn=self.end_of_turn, resume=resume)
         vad_probs = self.link.last_capture_vad()   # per VAD block of `audio`: the tail diagnostic (design 4.5)
         try:
-            # Queued, not waited for (design 14.8): the speaker check runs while it plays.
-            self._after_capture(lambda: self.link.queue_cue(chime_pcm(), TTS_RATE))   # captured
+            # The chime is queued, not waited for (design 14.8): the speaker check runs while it plays.
+            # When his turn has already continued (the net, design 4.3 path A) no chime is queued:
+            # the rest is heard and the whole turn transcribed again, until a capture ends for good.
+            while self._after_capture(lambda: self.link.queue_chime(chime_pcm(), TTS_RATE)):
+                whole = self._rest_of_turn(audio, vad_probs, max_seconds, silence_seconds, start_timeout_seconds)
+                if whole is not None:
+                    audio, vad_probs = whole
+                    segments, text = self._transcribe(audio)
             t0 = time.time()
             voiceprints, why = self.voiceprints.current()
             call = self.key(self.link.info()["generation"])

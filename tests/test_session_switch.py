@@ -49,8 +49,9 @@ class CallLink(ScriptedLink):
             self._state = tg.NONE
             raise RuntimeError("call dropped while playing")
 
-    def queue_cue(self, audio, rate) -> None:
+    def queue_chime(self, audio, rate) -> bool:
         self.play(audio, rate)
+        return False   # no turn continues on this fake link
 
 
 class OthersWaitLock(ServiceLock):

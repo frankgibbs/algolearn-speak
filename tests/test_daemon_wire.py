@@ -79,7 +79,7 @@ class HoldingLink:
     def info(self) -> dict:
         return {"state": self._state, "generation": 1, "end_reason": None}
 
-    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own):   # no turn end opens a net on a fake link (design 4.3)
         return False
 
     def state(self) -> str:
@@ -345,7 +345,7 @@ class TurnLink:
     def info(self) -> dict:
         return {"state": self._state, "generation": self.generation, "end_reason": None}
 
-    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own):   # no turn end opens a net on a fake link (design 4.3)
         return False
 
     def state(self) -> str:
@@ -366,8 +366,9 @@ class TurnLink:
     def play(self, audio, rate, speech_from=None, pulse_colour=None) -> None:
         self.log.append(("play", len(audio)))
 
-    def queue_cue(self, audio, rate) -> None:
+    def queue_chime(self, audio, rate) -> bool:
         self.log.append(("play", len(audio)))
+        return False   # no turn continues on a fake link
 
     def play_watched(self, segments, rate, classify, accept, pulse_colour):
         n = sum(len(a) for _tag, a in segments)

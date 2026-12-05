@@ -554,7 +554,7 @@ class ScriptedLink:
         self.clock.t += min(seconds, timeout_s)
         return tg.TIMEOUT if seconds >= timeout_s else result
 
-    def resolve_continuation(self, op, *, own, cue, cue_rate):   # no model end on a fake link (design 4.3)
+    def resolve_continuation(self, op, *, own):   # no turn end opens a net on a fake link (design 4.3)
         return False
 
     def last_capture_vad(self):   # the audio record() returns: 3 s, every block quiet
@@ -574,8 +574,9 @@ class ScriptedLink:
     def play(self, audio, rate, speech_from=None, pulse_colour=None) -> None:
         self.log.append(("cue",))
 
-    def queue_cue(self, audio, rate) -> None:
+    def queue_chime(self, audio, rate) -> bool:
         self.log.append(("cue",))
+        return False   # no turn continues before its reply returns on this fake link
 
     def hang_up(self) -> str:
         self.log.append(("hang_up",))
@@ -895,20 +896,29 @@ class TestInterrupt(HoldServiceCase):
 
 
 class ContinuingLink(ScriptedLink):
-    """The turn model ended his last turn and his speech went on (docs/DESIGN_TURN_TAKING.md 4.3):
-    the next op's resolve_continuation() finds it continued once."""
+    """His last turn ended and his speech went on within the net's window (docs/DESIGN_TURN_TAKING.md
+    4.3): after the reply returned, so the next op's resolve_continuation() finds it continued once
+    (path B); or before it returned (`chime_continues`: queue_chime says so, path A)."""
 
     def __init__(self, log, clock):
         super().__init__(log, clock)
         self.continued = True
+        self.chime_continues = 0   # how many of the next queue_chime calls find the turn continued
         self.resolved: list[tuple[str, bool]] = []
-        self.cues: list[tuple[np.ndarray, int]] = []
 
-    def resolve_continuation(self, op, *, own, cue, cue_rate):
+    def resolve_continuation(self, op, *, own):
         self.resolved.append((op, own))
-        self.cues.append((cue, cue_rate))
+        if op == tg.SAME_REPLY:
+            return True
         out, self.continued = self.continued, False
         return out
+
+    def queue_chime(self, audio, rate) -> bool:
+        if self.chime_continues:
+            self.chime_continues -= 1
+            self.log.append(("chime_skipped",))
+            return True
+        return super().queue_chime(audio, rate)
 
     def record(self, max_seconds, silence_seconds, start_timeout_seconds, cue, rate, *, turn, resume=False):
         self.log.append(("resume" if resume else "fresh", cue is None, turn is not None))
@@ -953,12 +963,58 @@ class TestContinuedTurn(HoldServiceCase):
                        proto.LISTEN_START_TIMEOUT_SECONDS), self.log)
         self.assertEqual(self.link.hung_up, 0)
 
-    def test_the_link_is_given_the_ear_open_beep_for_a_continuation(self):
+    def test_the_net_is_given_the_ear_open_beep(self):
         # DECISION (Frank, 2026-12-05), docs/DESIGN_TURN_TAKING.md 4.4: the same beep as every ear opening
+        self.assertEqual(self.svc.end_of_turn.beep_rate, eng.TTS_RATE)
+        np.testing.assert_array_equal(self.svc.end_of_turn.beep, d.ear_open_pcm())
+
+    def test_a_turn_that_continues_before_its_reply_returns_is_one_transcript(self):
+        # Path A (design 4.3): the first capture is transcribed, the turn continued meanwhile, so no
+        # chime; the rest is captured (no cue: the watch queued the beep) and the whole turn is
+        # transcribed again; the chime marks the final end.
+        self.link.continued = False
+        self.link.chime_continues = 1
+        self.assertEqual(self.svc.listen(self.sess, 30, 1.5, 20), {"text": HEARD})
+        self.assertEqual(self.log, [("fresh", False, True), ("record", 30, 1.5, 20), ("transcribe",),
+                                    ("chime_skipped",), ("resume", True, True), ("record", 30, 1.5, 20),
+                                    ("transcribe",), ("cue",)])
+        self.assertEqual(self.link.resolved, [("listen", False), (tg.SAME_REPLY, True)])
+
+    def test_path_a_passes_the_whole_turn_to_whisper(self):
+        self.link.continued = False
+        self.link.chime_continues = 2   # he went on twice before the reply returned
+        lengths = []
+        transcribe = self.engines.transcribe_timed
+        self.engines.transcribe_timed = lambda audio: (lengths.append(len(audio)), transcribe(audio))[1]
         self.svc.listen(self.sess, 30, 1.5, 20)
-        ((cue, rate),) = self.link.cues
-        self.assertEqual(rate, eng.TTS_RATE)
-        np.testing.assert_array_equal(cue, d.ear_open_pcm())
+        self.assertEqual(lengths, [3 * eng.STT_RATE, 6 * eng.STT_RATE, 9 * eng.STT_RATE])
+
+    def test_path_a_keeps_the_first_words_when_the_call_ends_in_the_resolve(self):
+        self.link.continued = False
+        self.link.chime_continues = 1
+        resolve = self.link.resolve_continuation
+
+        def ended(op, *, own):
+            if op == tg.SAME_REPLY:
+                self.link._state = tg.NONE
+                raise tg.CallEnded("the Telegram call ended before same_reply")
+            return resolve(op, own=own)
+        self.link.resolve_continuation = ended
+        with self.assertRaises(d.CallEndedError) as cm:
+            self.svc.listen(self.sess, 30, 1.5, 20)
+        self.assertIn("hi Angie", str(cm.exception))
+
+    def test_path_a_with_no_speech_in_the_rest_returns_the_first_capture(self):
+        self.link.continued = False
+        self.link.chime_continues = 1
+        record = self.link.record
+
+        def rest_is_silent(*a, resume=False, **k):
+            out = record(*a, resume=resume, **k)
+            return tg.TIMEOUT if resume else out
+        self.link.record = rest_is_silent
+        self.assertEqual(self.svc.listen(self.sess, 30, 1.5, 20), {"text": HEARD})
+        self.assertEqual(self.log[-2:], [("record", 30, 1.5, 20), ("cue",)])   # the chime, no second Whisper
 
     def test_listen_resumes_without_a_cue(self):
         self.assertEqual(self.svc.listen(self.sess, 30, 1.5, 20), {"text": HEARD})
@@ -1092,6 +1148,7 @@ class TestPhraseSettings(unittest.TestCase):
     def test_bad_end_of_turn_settings_fail_at_startup(self):
         for over, msg in (({"SPEAK_END_OF_TURN_BEAT": "2.0"}, "SPEAK_END_OF_TURN_BEAT=2.0 must be"),
                           ({"SPEAK_END_OF_TURN_BEAT": "0.05"}, "SPEAK_END_OF_TURN_BEAT=0.05 must be"),
+                          ({"SPEAK_END_OF_TURN_BEAT": "0.3"}, "at least 0.5 s \\(the pre-roll\\)"),
                           ({"SPEAK_END_OF_TURN_THRESHOLD": "0"}, "SPEAK_END_OF_TURN_THRESHOLD=0.0 must be"),
                           ({"SPEAK_END_OF_TURN_THRESHOLD": "1.5"}, "SPEAK_END_OF_TURN_THRESHOLD=1.5 must be"),
                           ({"SPEAK_END_OF_TURN_BEAT": "soon"}, "must be numbers"),
